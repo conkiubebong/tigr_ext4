@@ -1,0 +1,157 @@
+"""Open ext4 images on disk by range and extract them into a folder.
+
+Nothing larger than one piece (1 MiB) of file data is held in memory, so
+multi-gigabyte images work. The folder has `rootfs` with regular files and
+directories and a manifest `ext4.txt`:
+
+    ext4 1
+    block_size=4096          (and label=, uuid=, inode_size=, blocks=, inodes=)
+    kind <TAB> mode <TAB> uid <TAB> gid <TAB> mtime <TAB> size <TAB> nlink <TAB> rdev_major <TAB> rdev_minor <TAB> path <TAB> target
+    x <TAB> name <TAB> hex-value        (an extended attribute of the entry above)
+
+`kind` is file, dir, symlink, chr, blk, fifo, sock or hardlink (then `target`
+is the path of the first link). The root is the path `.`. Symlinks, devices,
+sockets and pipes live only in the manifest; modes, owners and attributes such
+as `security.selinux` and `security.capability` are kept there too. Windows
+build: uses `tigrfs_windows`.
+"""
+
+import tigrfs_windows as fs
+from ext4 import Ext4Source, Ext4Fs, Ext4Entry, Xattr, Inode, ext4_open, ext4_walk, ext4_inode, ext4_lookup, ext4_read_range
+from ext4 import ext4_read_inode, ext4_unsafe_name, hex_of, S_IFDIR
+
+WINDOW: int = 65536
+PIECE: int = 1048576
+
+
+class FileSource(Ext4Source):
+    """An image file (or a partition at `base` inside a file), read by range
+    through a 64 KiB read-ahead window."""
+    path: str
+    base: int
+    total: int
+    win_off: int
+    win: list[int]
+
+    def __init__(self, path: str, base: int = 0) -> None:
+        self.path = path
+        self.base = base
+        self.total = fs.file_size(path)
+        self.win_off = 0
+        self.win = []
+
+    def size(self) -> int:
+        n: int = self.total - self.base
+        if n < 0:
+            return 0
+        return n
+
+    def read(self, off: int, n: int) -> list[int]:
+        if n <= 0 or off < 0 or off >= self.size():
+            return []
+        if off + n > self.size():
+            n = self.size() - off
+        if n >= WINDOW:
+            return fs.read_range(self.path, self.base + off, n)
+        if len(self.win) > 0 and off >= self.win_off and off + n <= self.win_off + len(self.win):
+            return self.win[off - self.win_off:off - self.win_off + n]
+        wo: int = off - off % WINDOW
+        if off + n > wo + WINDOW:
+            return fs.read_range(self.path, self.base + off, n)
+        w: int = WINDOW
+        if wo + w > self.size():
+            w = self.size() - wo
+        self.win = fs.read_range(self.path, self.base + wo, w)
+        self.win_off = wo
+        if off + n > wo + len(self.win):
+            return []
+        return self.win[off - wo:off - wo + n]
+
+
+def ext4_file_open(path: str, base: int = 0) -> Ext4Fs:
+    """Open the ext4 image at `path`, starting at byte `base`. Raises ValueError."""
+    return ext4_open(FileSource(path, base))
+
+
+def _disk(root: str, name: str) -> str:
+    return fs.path_join(root, name.replace("/", "\\"))
+
+
+def _clean_field(s: str) -> bool:
+    return s.find("\t") < 0 and s.find("\n") < 0 and s.find("\r") < 0
+
+
+def ext4_extract(v: Ext4Fs, outdir: str) -> int:
+    """Extract the whole tree of `v` into `outdir` (`rootfs` and `ext4.txt`).
+    Returns the number of entries. Raises ValueError for an unsafe name or a
+    corrupt image."""
+    entries: list[Ext4Entry] = ext4_walk(v)
+    root: str = fs.path_join(outdir, "rootfs")
+    fs.create_dir_all(root)
+    lines: list[str] = []
+    lines.append("ext4 1")
+    lines.append("block_size=" + str(v.block_size))
+    lines.append("inode_size=" + str(v.inode_size))
+    lines.append("blocks=" + str(v.blocks_count))
+    lines.append("inodes=" + str(v.inodes_count))
+    lines.append("label=" + v.label)
+    lines.append("uuid=" + v.uuid)
+    for e in entries:
+        if e.path != "." and ext4_unsafe_name(e.path):
+            raise ValueError("ext4: unsafe entry name '" + e.path + "'")
+        kind: str = e.kind
+        target: str = e.target
+        if e.link_of != "":
+            kind = "hardlink"
+            target = e.link_of
+        if not _clean_field(target):
+            raise ValueError("ext4: link target contains a control character: " + e.path)
+        lines.append(kind + "\t" + str(e.mode) + "\t" + str(e.uid) + "\t" + str(e.gid) + "\t" + str(e.mtime) + "\t" + str(e.size) + "\t" + str(e.nlink) + "\t" + str(e.rdev_major) + "\t" + str(e.rdev_minor) + "\t" + e.path + "\t" + target)
+        for a in e.xattrs:
+            if _clean_field(a.name):
+                lines.append("x\t" + a.name + "\t" + hex_of(a.value))
+        if e.path == ".":
+            continue
+        if kind == "dir":
+            fs.create_dir_all(_disk(root, e.path))
+        elif kind == "file":
+            _write_file(v, e, _disk(root, e.path))
+    fs.write_text(fs.path_join(outdir, "ext4.txt"), "\n".join(lines) + "\n")
+    return len(entries)
+
+
+def _write_file(v: Ext4Fs, e: Ext4Entry, dst: str) -> None:
+    n: Inode = ext4_inode(v, e.ino)
+    fs.create_dir_all(fs.path_dir(dst))
+    fs.write_file(dst, [])
+    pos: int = 0
+    while pos < n.size:
+        want: int = n.size - pos
+        if want > PIECE:
+            want = PIECE
+        data: list[int] = ext4_read_range(v, n, pos, want)
+        if len(data) != want:
+            raise ValueError("ext4: short read in " + e.path)
+        fs.write_range(dst, pos, data)
+        pos += want
+    if n.size > 0:
+        fs.truncate(dst, n.size)
+
+
+def ext4_file_extract(src: str, outdir: str, base: int = 0) -> int:
+    """Extract image file `src` into folder `outdir`. Returns the number of entries."""
+    return ext4_extract(ext4_file_open(src, base), outdir)
+
+
+def ext4_file_list(src: str, base: int = 0) -> list[Ext4Entry]:
+    """List every path of image file `src`."""
+    return ext4_walk(ext4_file_open(src, base))
+
+
+def ext4_file_read(src: str, path: str, base: int = 0) -> list[int]:
+    """Content of `path` inside image file `src`."""
+    v: Ext4Fs = ext4_file_open(src, base)
+    ino: int = ext4_lookup(v, path)
+    if ino < 0:
+        raise ValueError("ext4: no such file: " + path)
+    return ext4_read_inode(v, ext4_inode(v, ino))

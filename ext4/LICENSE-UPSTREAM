@@ -1,0 +1,7 @@
+Format definition: the ext4 Disk Layout (kernel.org wiki, "ext4 Data Structures and Algorithms"
+and the ext4 Disk Layout page: https://docs.kernel.org/filesystems/ext4/ and
+https://ext4.wiki.kernel.org/index.php/Ext4_Disk_Layout).
+
+This module contains no code from the Linux kernel, e2fsprogs (GPL), make_ext4fs / libext2_utils or
+any other project. It is written from the published on-disk format description, and checked
+against a hand-built test image and real Android ext4 partition images.

@@ -1,1 +1,1037 @@
-# ext4: public re-exports for tigr_ext4
+"""ext4 filesystem image reader over integer byte lists (pure Tigr).
+
+Written from the ext4 Disk Layout description (kernel.org wiki). Everything is
+little endian. The image is read through an `Ext4Source` (`MemSource` for bytes
+in memory, `ext4.files.FileSource` for a file read by range), one block at a
+time, so a multi-gigabyte image is never loaded whole.
+
+Supported: superblock, 32/64-bit group descriptors, meta_bg, 128/256-byte
+inodes with extra fields, extent trees of any depth and the old block map,
+linear and htree directories (read linearly) with file types, fast and slow
+symlinks, extended attributes (inode body, xattr block, EA inodes), inline
+data, sparse holes and uninitialized extents. The journal is ignored.
+Not supported: compression, encrypted contents (read as stored), checksums are
+not verified.
+"""
+
+EXT4_MAGIC: int = 0xEF53
+ROOT_INO: int = 2
+
+INCOMPAT_COMPRESSION: int = 0x1
+INCOMPAT_FILETYPE: int = 0x2
+INCOMPAT_RECOVER: int = 0x4
+INCOMPAT_JOURNAL_DEV: int = 0x8
+INCOMPAT_META_BG: int = 0x10
+INCOMPAT_EXTENTS: int = 0x40
+INCOMPAT_64BIT: int = 0x80
+INCOMPAT_MMP: int = 0x100
+INCOMPAT_FLEX_BG: int = 0x200
+INCOMPAT_EA_INODE: int = 0x400
+INCOMPAT_CSUM_SEED: int = 0x2000
+INCOMPAT_LARGEDIR: int = 0x4000
+INCOMPAT_INLINE_DATA: int = 0x8000
+INCOMPAT_ENCRYPT: int = 0x10000
+INCOMPAT_CASEFOLD: int = 0x20000
+INCOMPAT_KNOWN: int = 0x2 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000
+
+RO_SPARSE_SUPER: int = 0x1
+RO_LARGE_FILE: int = 0x2
+RO_HUGE_FILE: int = 0x8
+RO_GDT_CSUM: int = 0x10
+RO_DIR_NLINK: int = 0x20
+RO_EXTRA_ISIZE: int = 0x40
+RO_BIGALLOC: int = 0x200
+RO_METADATA_CSUM: int = 0x400
+
+COMPAT_HAS_JOURNAL: int = 0x4
+
+FL_ENCRYPT: int = 0x800
+FL_INDEX: int = 0x1000
+FL_HUGE_FILE: int = 0x40000
+FL_EXTENTS: int = 0x80000
+FL_EA_INODE: int = 0x200000
+FL_INLINE_DATA: int = 0x10000000
+
+S_IFMT: int = 0xF000
+S_IFIFO: int = 0x1000
+S_IFCHR: int = 0x2000
+S_IFDIR: int = 0x4000
+S_IFBLK: int = 0x6000
+S_IFREG: int = 0x8000
+S_IFLNK: int = 0xA000
+S_IFSOCK: int = 0xC000
+
+FT_UNKNOWN: int = 0
+FT_REG: int = 1
+FT_DIR: int = 2
+FT_CHR: int = 3
+FT_BLK: int = 4
+FT_FIFO: int = 5
+FT_SOCK: int = 6
+FT_SYMLINK: int = 7
+
+XATTR_MAGIC: int = 0xEA020000
+EXTENT_MAGIC: int = 0xF30A
+MAX_DEPTH: int = 256
+CACHE_BLOCKS: int = 512
+
+
+def u16le(data: list[int], off: int) -> int:
+    """Little-endian u16 at `off`."""
+    return (data[off] & 255) | ((data[off + 1] & 255) << 8)
+
+
+def u32le(data: list[int], off: int) -> int:
+    """Little-endian u32 at `off`."""
+    return (data[off] & 255) | ((data[off + 1] & 255) << 8) | ((data[off + 2] & 255) << 16) | ((data[off + 3] & 255) << 24)
+
+
+def put16(out: list[int], v: int) -> None:
+    out.append(v & 255)
+    out.append((v >> 8) & 255)
+
+
+def put32(out: list[int], v: int) -> None:
+    out.append(v & 255)
+    out.append((v >> 8) & 255)
+    out.append((v >> 16) & 255)
+    out.append((v >> 24) & 255)
+
+
+def str_of(data: list[int], start: int, n: int) -> str:
+    """Text of `n` bytes at `start`: UTF-8 when it decodes, else one char per byte."""
+    plain: bool = True
+    i: int = start
+    while i < start + n:
+        if data[i] >= 128 or data[i] == 0:
+            plain = False
+        i += 1
+    if plain:
+        s: str = ""
+        j: int = start
+        while j < start + n:
+            s += chr(data[j])
+            j += 1
+        return s
+    raw: list[u8] = []
+    k: int = start
+    while k < start + n:
+        if data[k] != 0:
+            raw.append(u8(data[k]))
+        k += 1
+    return raw.decode_utf8()
+
+
+def bytes_of(s: str) -> list[int]:
+    """UTF-8 bytes of `s`."""
+    out: list[int] = []
+    ascii_only: bool = True
+    for ch in s:
+        if ord(ch) >= 128:
+            ascii_only = False
+    if ascii_only:
+        for ch2 in s:
+            out.append(ord(ch2))
+        return out
+    raw: list[u8] = s.encode_utf8z()
+    i: int = 0
+    while i < len(raw) - 1:
+        out.append(int(raw[i]))
+        i += 1
+    return out
+
+
+class Ext4Source:
+    """Where the image bytes come from. Subclasses override both methods."""
+
+    def read(self, off: int, n: int) -> list[int]:
+        """Up to `n` bytes at `off`; fewer only at the end of the image."""
+        return []
+
+    def size(self) -> int:
+        """Image size in bytes."""
+        return 0
+
+
+class MemSource(Ext4Source):
+    """An image held in memory."""
+    data: list[int]
+
+    def __init__(self, data: list[int]) -> None:
+        self.data = data
+
+    def read(self, off: int, n: int) -> list[int]:
+        if off >= len(self.data) or n <= 0:
+            return []
+        end: int = off + n
+        if end > len(self.data):
+            end = len(self.data)
+        return self.data[off:end]
+
+    def size(self) -> int:
+        return len(self.data)
+
+
+class Xattr:
+    """One extended attribute; `name` carries the prefix (`security.selinux`)."""
+    name: str
+    value: list[int]
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.value = []
+
+
+class Inode:
+    """A parsed inode. `block` is the 60 byte i_block area."""
+    ino: int
+    mode: int
+    uid: int
+    gid: int
+    size: int
+    atime: int
+    ctime: int
+    mtime: int
+    crtime: int
+    links: int
+    flags: int
+    blocks: int
+    block: list[int]
+    file_acl: int
+    extra_isize: int
+    raw: list[int]
+    ext: list[int]
+    ext_ready: bool
+
+    def __init__(self) -> None:
+        self.ino = 0
+        self.mode = 0
+        self.uid = 0
+        self.gid = 0
+        self.size = 0
+        self.atime = 0
+        self.ctime = 0
+        self.mtime = 0
+        self.crtime = 0
+        self.links = 0
+        self.flags = 0
+        self.blocks = 0
+        self.block = []
+        self.file_acl = 0
+        self.extra_isize = 0
+        self.raw = []
+        self.ext = []
+        self.ext_ready = False
+
+
+class DirEntry:
+    """One directory entry; `file_type` is an FT_* value (0 when the filesystem has no file types)."""
+    ino: int
+    file_type: int
+    name: str
+
+    def __init__(self) -> None:
+        self.ino = 0
+        self.file_type = 0
+        self.name = ""
+
+
+class Ext4Fs:
+    """An opened filesystem: the superblock fields and the reading state."""
+    src: Ext4Source
+    block_size: int
+    blocks_count: int
+    inodes_count: int
+    first_data_block: int
+    blocks_per_group: int
+    inodes_per_group: int
+    inode_size: int
+    desc_size: int
+    group_count: int
+    first_meta_bg: int
+    compat: int
+    incompat: int
+    ro_compat: int
+    label: str
+    uuid: str
+    state: int
+    free_blocks: int
+    inode_tables: list[int]
+    cache: dict[int, int]
+    cache_data: list[list[int]]
+    cache_n: int
+    lenient: bool
+    errors: list[str]
+
+    def __init__(self) -> None:
+        self.lenient = False
+        self.errors = []
+        self.block_size = 4096
+        self.blocks_count = 0
+        self.inodes_count = 0
+        self.first_data_block = 0
+        self.blocks_per_group = 0
+        self.inodes_per_group = 0
+        self.inode_size = 128
+        self.desc_size = 32
+        self.group_count = 0
+        self.first_meta_bg = 0
+        self.compat = 0
+        self.incompat = 0
+        self.ro_compat = 0
+        self.label = ""
+        self.uuid = ""
+        self.state = 0
+        self.free_blocks = 0
+        self.inode_tables = []
+        self.cache = {}
+        self.cache_data = []
+        self.cache_n = 0
+        self.src = Ext4Source()
+
+
+class Ext4Entry:
+    """One path of the tree, as listed by `ext4_walk`. `kind` is one of file,
+    dir, symlink, chr, blk, fifo, sock. `link_of` is the first path of the same
+    inode when this one is a further hard link, else empty."""
+    path: str
+    ino: int
+    kind: str
+    mode: int
+    uid: int
+    gid: int
+    mtime: int
+    atime: int
+    ctime: int
+    size: int
+    nlink: int
+    rdev_major: int
+    rdev_minor: int
+    target: str
+    selabel: str
+    link_of: str
+    xattrs: list[Xattr]
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.ino = 0
+        self.kind = "file"
+        self.mode = 0
+        self.uid = 0
+        self.gid = 0
+        self.mtime = 0
+        self.atime = 0
+        self.ctime = 0
+        self.size = 0
+        self.nlink = 1
+        self.rdev_major = 0
+        self.rdev_minor = 0
+        self.target = ""
+        self.selabel = ""
+        self.link_of = ""
+        self.xattrs = []
+
+
+def _hex2(v: int) -> str:
+    digits: str = "0123456789abcdef"
+    return digits[(v >> 4) & 15] + digits[v & 15]
+
+
+def hex_of(data: list[int]) -> str:
+    """Lower-case hex text of the bytes."""
+    s: str = ""
+    for b in data:
+        s += _hex2(b)
+    return s
+
+
+def bytes_of_hex(s: str) -> list[int]:
+    """Bytes of a hex text; raises ValueError on a bad digit or odd length."""
+    if len(s) % 2 != 0:
+        raise ValueError("ext4: odd hex length")
+    out: list[int] = []
+    i: int = 0
+    while i < len(s):
+        out.append((_nib(s[i]) << 4) | _nib(s[i + 1]))
+        i += 2
+    return out
+
+
+def _nib(c: str) -> int:
+    o: int = ord(c)
+    if o >= 48 and o <= 57:
+        return o - 48
+    if o >= 97 and o <= 102:
+        return o - 87
+    if o >= 65 and o <= 70:
+        return o - 55
+    raise ValueError("ext4: bad hex digit")
+
+
+def _uuid_text(d: list[int], off: int) -> str:
+    h: str = hex_of(d[off:off + 16])
+    return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+
+
+def ext4_open(src: Ext4Source) -> Ext4Fs:
+    """Open the filesystem behind `src`; raises ValueError for anything that is
+    not a supported ext2/3/4 image."""
+    sb: list[int] = src.read(1024, 1024)
+    if len(sb) < 1024:
+        raise ValueError("ext4: image is too small for a superblock")
+    if u16le(sb, 0x38) != EXT4_MAGIC:
+        raise ValueError("ext4: bad superblock magic")
+    v: Ext4Fs = Ext4Fs()
+    v.src = src
+    v.inodes_count = u32le(sb, 0x00)
+    v.blocks_count = u32le(sb, 0x04)
+    v.free_blocks = u32le(sb, 0x0C)
+    v.first_data_block = u32le(sb, 0x14)
+    lbs: int = u32le(sb, 0x18)
+    if lbs > 6:
+        raise ValueError("ext4: unsupported block size")
+    v.block_size = 1024 << lbs
+    v.blocks_per_group = u32le(sb, 0x20)
+    v.inodes_per_group = u32le(sb, 0x28)
+    v.state = u16le(sb, 0x3A)
+    rev: int = u32le(sb, 0x4C)
+    v.inode_size = 128
+    if rev >= 1:
+        v.inode_size = u16le(sb, 0x58)
+        v.compat = u32le(sb, 0x5C)
+        v.incompat = u32le(sb, 0x60)
+        v.ro_compat = u32le(sb, 0x64)
+    v.uuid = _uuid_text(sb, 0x68)
+    v.label = str_of(sb, 0x78, 16)
+    if (v.incompat & INCOMPAT_COMPRESSION) != 0:
+        raise ValueError("ext4: compressed filesystems are not supported")
+    if (v.incompat & INCOMPAT_JOURNAL_DEV) != 0:
+        raise ValueError("ext4: external journal device, not a filesystem")
+    if (v.incompat & ~INCOMPAT_KNOWN) != 0:
+        raise ValueError("ext4: unknown incompatible feature flags")
+    v.desc_size = 32
+    if (v.incompat & INCOMPAT_64BIT) != 0:
+        v.desc_size = u16le(sb, 0xFE)
+        v.blocks_count = v.blocks_count | (u32le(sb, 0x150) << 32)
+        if v.desc_size < 64 or v.desc_size > 1024 or (v.desc_size & (v.desc_size - 1)) != 0:
+            raise ValueError("ext4: bad group descriptor size")
+    v.first_meta_bg = u32le(sb, 0x104)
+    if v.blocks_per_group == 0 or v.inodes_per_group == 0 or v.inodes_count == 0:
+        raise ValueError("ext4: bad group geometry")
+    if v.blocks_per_group > v.block_size * 8:
+        raise ValueError("ext4: too many blocks per group")
+    if v.inode_size < 128 or v.inode_size > v.block_size or (v.inode_size & (v.inode_size - 1)) != 0:
+        raise ValueError("ext4: bad inode size")
+    if v.blocks_count <= v.first_data_block:
+        raise ValueError("ext4: bad block count")
+    v.group_count = (v.blocks_count - v.first_data_block + v.blocks_per_group - 1) // v.blocks_per_group
+    if v.group_count * v.inodes_per_group < v.inodes_count:
+        raise ValueError("ext4: inode count exceeds the groups")
+    g: int = 0
+    while g < v.group_count:
+        v.inode_tables.append(_group_inode_table(v, g))
+        g += 1
+    return v
+
+
+def ext4_open_bytes(data: list[int]) -> Ext4Fs:
+    """Open an image held in memory."""
+    return ext4_open(MemSource(data))
+
+
+def _has_super(v: Ext4Fs, g: int) -> bool:
+    if (v.ro_compat & RO_SPARSE_SUPER) == 0:
+        return True
+    if g <= 1:
+        return True
+    if g % 2 == 0:
+        return False
+    for b in [3, 5, 7]:
+        x: int = g
+        while x % b == 0:
+            x = x // b
+        if x == 1:
+            return True
+    return False
+
+
+def _group_inode_table(v: Ext4Fs, g: int) -> int:
+    bs: int = v.block_size
+    dpb: int = bs // v.desc_size
+    off: int = 0
+    if (v.incompat & INCOMPAT_META_BG) != 0 and g >= v.first_meta_bg * dpb:
+        g0: int = (g // dpb) * dpb
+        blk: int = v.first_data_block + g0 * v.blocks_per_group
+        if _has_super(v, g0):
+            blk += 1
+        off = blk * bs + (g % dpb) * v.desc_size
+    else:
+        off = (v.first_data_block + 1) * bs + g * v.desc_size
+    d: list[int] = v.src.read(off, v.desc_size)
+    if len(d) < v.desc_size:
+        raise ValueError("ext4: group descriptor is truncated")
+    t: int = u32le(d, 8)
+    if v.desc_size >= 64:
+        t = t | (u32le(d, 0x28) << 32)
+    if t >= v.blocks_count:
+        raise ValueError("ext4: inode table of group " + str(g) + " is outside the image")
+    return t
+
+
+def _block(v: Ext4Fs, blk: int) -> list[int]:
+    """One block, through a small cache."""
+    if blk < 0 or blk >= v.blocks_count:
+        raise ValueError("ext4: block " + str(blk) + " is outside the image")
+    if blk in v.cache:
+        return v.cache_data[v.cache[blk]]
+    d: list[int] = v.src.read(blk * v.block_size, v.block_size)
+    if len(d) != v.block_size:
+        raise ValueError("ext4: block " + str(blk) + " is truncated")
+    if v.cache_n >= CACHE_BLOCKS:
+        v.cache = {}
+        v.cache_data = []
+        v.cache_n = 0
+    v.cache[blk] = len(v.cache_data)
+    v.cache_data.append(d)
+    v.cache_n += 1
+    return d
+
+
+def ext4_inode(v: Ext4Fs, ino: int) -> Inode:
+    """Parse inode number `ino`; raises ValueError when out of range or truncated."""
+    if ino < 1 or ino > v.inodes_count:
+        raise ValueError("ext4: inode number " + str(ino) + " out of range")
+    g: int = (ino - 1) // v.inodes_per_group
+    idx: int = (ino - 1) % v.inodes_per_group
+    off: int = v.inode_tables[g] * v.block_size + idx * v.inode_size
+    d: list[int] = v.src.read(off, v.inode_size)
+    if len(d) < v.inode_size:
+        raise ValueError("ext4: inode " + str(ino) + " is truncated")
+    n: Inode = Inode()
+    n.ino = ino
+    n.raw = d
+    n.mode = u16le(d, 0)
+    n.uid = u16le(d, 2) | (u16le(d, 0x78) << 16)
+    n.gid = u16le(d, 0x18) | (u16le(d, 0x7A) << 16)
+    n.size = u32le(d, 4) | (u32le(d, 0x6C) << 32)
+    n.links = u16le(d, 0x1A)
+    n.blocks = u32le(d, 0x1C) | (u16le(d, 0x74) << 32)
+    n.flags = u32le(d, 0x20)
+    n.block = d[0x28:0x28 + 60]
+    n.file_acl = u32le(d, 0x68) | (u16le(d, 0x76) << 32)
+    n.atime = u32le(d, 8)
+    n.ctime = u32le(d, 0x0C)
+    n.mtime = u32le(d, 0x10)
+    if v.inode_size > 128:
+        n.extra_isize = u16le(d, 0x80)
+        if n.extra_isize > v.inode_size - 128:
+            n.extra_isize = 0
+        if n.extra_isize >= 8:
+            n.ctime = _time(n.ctime, u32le(d, 0x84))
+        if n.extra_isize >= 12:
+            n.mtime = _time(n.mtime, u32le(d, 0x88))
+        if n.extra_isize >= 16:
+            n.atime = _time(n.atime, u32le(d, 0x8C))
+        if n.extra_isize >= 20:
+            n.crtime = _time(u32le(d, 0x90), u32le(d, 0x94))
+    return n
+
+
+def _time(lo: int, extra: int) -> int:
+    epoch: int = extra & 3
+    sec: int = lo
+    if lo >= 0x80000000:
+        sec = lo - 0x100000000
+    return sec + (epoch << 32)
+
+
+def inode_kind(n: Inode) -> str:
+    """file, dir, symlink, chr, blk, fifo, sock or unknown."""
+    t: int = n.mode & S_IFMT
+    if t == S_IFREG:
+        return "file"
+    if t == S_IFDIR:
+        return "dir"
+    if t == S_IFLNK:
+        return "symlink"
+    if t == S_IFCHR:
+        return "chr"
+    if t == S_IFBLK:
+        return "blk"
+    if t == S_IFIFO:
+        return "fifo"
+    if t == S_IFSOCK:
+        return "sock"
+    return "unknown"
+
+
+def inode_rdev(n: Inode) -> list[int]:
+    """[major, minor] of a device inode."""
+    a: int = u32le(n.block, 0)
+    if a != 0:
+        return [(a >> 8) & 255, a & 255]
+    b: int = u32le(n.block, 4)
+    return [(b & 0xFFF00) >> 8, (b & 0xFF) | ((b >> 12) & 0xFFF00)]
+
+
+# ---------------------------------------------------------------- mapping
+
+def _add_run(out: list[int], lb: int, pb: int, ln: int, uninit: int) -> None:
+    k: int = len(out)
+    if k >= 4 and uninit == 0 and out[k - 2] == 0 and out[k - 4] + out[k - 3] == lb and out[k - 1] + out[k - 3] == pb:
+        out[k - 3] = out[k - 3] + ln
+        return
+    out.append(lb)
+    out.append(ln)
+    out.append(uninit)
+    out.append(pb)
+
+
+def _extent_node(v: Ext4Fs, d: list[int], out: list[int], level: int) -> None:
+    if level > 6:
+        raise ValueError("ext4: extent tree is too deep")
+    if len(d) < 12 or u16le(d, 0) != EXTENT_MAGIC:
+        raise ValueError("ext4: bad extent header")
+    entries: int = u16le(d, 2)
+    depth: int = u16le(d, 6)
+    if 12 + entries * 12 > len(d):
+        raise ValueError("ext4: extent node overflows its block")
+    i: int = 0
+    while i < entries:
+        o: int = 12 + i * 12
+        if depth == 0:
+            lb: int = u32le(d, o)
+            ln: int = u16le(d, o + 4)
+            un: int = 0
+            if ln > 32768:
+                ln -= 32768
+                un = 1
+            pb: int = u32le(d, o + 8) | (u16le(d, o + 6) << 32)
+            if ln > 0:
+                if pb + ln > v.blocks_count:
+                    raise ValueError("ext4: extent points outside the image")
+                _add_run(out, lb, pb, ln, un)
+        else:
+            leaf: int = u32le(d, o + 4) | (u16le(d, o + 8) << 32)
+            _extent_node(v, _block(v, leaf), out, level + 1)
+        i += 1
+
+
+def _indirect(v: Ext4Fs, pblk: int, lvl: int, base: int, limit: int, out: list[int]) -> None:
+    if pblk == 0 or base >= limit:
+        return
+    d: list[int] = _block(v, pblk)
+    ppb: int = v.block_size // 4
+    span: int = 1
+    j: int = 1
+    while j < lvl:
+        span = span * ppb
+        j += 1
+    i: int = 0
+    while i < ppb:
+        p: int = u32le(d, i * 4)
+        b: int = base + i * span
+        if b >= limit:
+            return
+        if p != 0:
+            if lvl == 1:
+                _add_run(out, b, p, 1, 0)
+            else:
+                _indirect(v, p, lvl - 1, b, limit, out)
+        i += 1
+
+
+def inode_extents(v: Ext4Fs, n: Inode) -> list[int]:
+    """The mapping of the inode as flat quads [logical block, length, uninitialized(0/1), physical block]."""
+    if n.ext_ready:
+        return n.ext
+    out: list[int] = []
+    if (n.flags & FL_INLINE_DATA) == 0:
+        if (n.flags & FL_EXTENTS) != 0:
+            _extent_node(v, n.block, out, 0)
+        else:
+            limit: int = (n.size + v.block_size - 1) // v.block_size
+            ppb: int = v.block_size // 4
+            i: int = 0
+            while i < 12 and i < limit:
+                p: int = u32le(n.block, i * 4)
+                if p != 0:
+                    if p >= v.blocks_count:
+                        raise ValueError("ext4: block pointer outside the image")
+                    _add_run(out, i, p, 1, 0)
+                i += 1
+            _indirect(v, u32le(n.block, 48), 1, 12, limit, out)
+            _indirect(v, u32le(n.block, 52), 2, 12 + ppb, limit, out)
+            _indirect(v, u32le(n.block, 56), 3, 12 + ppb + ppb * ppb, limit, out)
+    n.ext = out
+    n.ext_ready = True
+    return out
+
+
+# ---------------------------------------------------------------- content
+
+def _inline_data(v: Ext4Fs, n: Inode) -> list[int]:
+    """The whole inline content: i_block bytes then the `system.data` attribute."""
+    out: list[int] = []
+    take: int = n.size
+    if take > 60:
+        take = 60
+    out.extend(n.block[0:take])
+    if n.size > 60:
+        for a in ext4_xattrs(v, n):
+            if a.name == "system.data":
+                out.extend(a.value)
+    if len(out) > n.size:
+        out = out[0:n.size]
+    return out
+
+
+def ext4_read_range(v: Ext4Fs, n: Inode, off: int, count: int) -> list[int]:
+    """Up to `count` bytes of the inode's content from `off` (holes and
+    uninitialized extents read as zeros); the result is shorter at the end of the file."""
+    if off < 0 or count < 0:
+        raise ValueError("ext4: negative range")
+    if off >= n.size or count == 0:
+        return []
+    end: int = off + count
+    if end > n.size:
+        end = n.size
+    if (n.flags & FL_INLINE_DATA) != 0:
+        return _inline_data(v, n)[off:end]
+    bs: int = v.block_size
+    ex: list[int] = inode_extents(v, n)
+    out: list[int] = []
+    pos: int = off
+    i: int = 0
+    while i < len(ex) and pos < end:
+        s: int = ex[i] * bs
+        e: int = (ex[i] + ex[i + 1]) * bs
+        if e > pos:
+            if s > pos:
+                gap: int = s - pos
+                if pos + gap > end:
+                    gap = end - pos
+                out.extend([0] * gap)
+                pos += gap
+            if pos < end and s <= pos:
+                stop: int = e
+                if stop > end:
+                    stop = end
+                if ex[i + 2] != 0:
+                    out.extend([0] * (stop - pos))
+                else:
+                    chunk: list[int] = v.src.read(ex[i + 3] * bs + (pos - s), stop - pos)
+                    if len(chunk) != stop - pos:
+                        raise ValueError("ext4: file data is truncated")
+                    out.extend(chunk)
+                pos = stop
+        i += 4
+    if pos < end:
+        out.extend([0] * (end - pos))
+    return out
+
+
+def ext4_read_inode(v: Ext4Fs, n: Inode) -> list[int]:
+    """The whole content of the inode (do not use on huge files; see `ext4_read_range`)."""
+    return ext4_read_range(v, n, 0, n.size)
+
+
+def ext4_readlink(v: Ext4Fs, n: Inode) -> str:
+    """Target text of a symlink inode (fast, slow or inline)."""
+    if (n.mode & S_IFMT) != S_IFLNK:
+        raise ValueError("ext4: not a symlink")
+    if n.size > 4096:
+        raise ValueError("ext4: symlink target is too long")
+    data: list[int] = []
+    if (n.flags & FL_INLINE_DATA) != 0:
+        data = _inline_data(v, n)
+    elif n.size < 60 and (n.flags & FL_EXTENTS) == 0:
+        data = n.block[0:n.size]
+    elif n.size < 60 and (n.blocks == 0 or (n.file_acl != 0 and n.blocks <= v.block_size // 512)):
+        data = n.block[0:n.size]
+    else:
+        data = ext4_read_range(v, n, 0, n.size)
+    return str_of(data, 0, len(data))
+
+
+# ---------------------------------------------------------------- xattrs
+
+def _xattr_prefix(idx: int) -> str:
+    if idx == 1:
+        return "user."
+    if idx == 2:
+        return "system.posix_acl_access"
+    if idx == 3:
+        return "system.posix_acl_default"
+    if idx == 4:
+        return "trusted."
+    if idx == 6:
+        return "security."
+    if idx == 7:
+        return "system."
+    if idx == 8:
+        return "system.richacl"
+    return ""
+
+
+def _xattr_entries(v: Ext4Fs, d: list[int], start: int, vbase: int, out: list[Xattr]) -> None:
+    """Parse entries beginning at `start`; value offsets count from `vbase`."""
+    p: int = start
+    while p + 16 <= len(d):
+        if u32le(d, p) == 0:
+            return
+        name_len: int = d[p]
+        idx: int = d[p + 1]
+        voff: int = u16le(d, p + 2)
+        vino: int = u32le(d, p + 4)
+        vsize: int = u32le(d, p + 8)
+        if p + 16 + name_len > len(d):
+            raise ValueError("ext4: xattr entry overflows")
+        a: Xattr = Xattr()
+        a.name = _xattr_prefix(idx) + str_of(d, p + 16, name_len)
+        if vino != 0:
+            en: Inode = ext4_inode(v, vino)
+            a.value = ext4_read_range(v, en, 0, vsize)
+        elif vsize > 0:
+            if vbase + voff + vsize > len(d):
+                raise ValueError("ext4: xattr value overflows")
+            a.value = d[vbase + voff:vbase + voff + vsize]
+        out.append(a)
+        p += (16 + name_len + 3) & ~3
+
+
+def ext4_xattrs(v: Ext4Fs, n: Inode) -> list[Xattr]:
+    """All extended attributes of the inode (inode body first, then the xattr block)."""
+    out: list[Xattr] = []
+    ex: int = n.extra_isize
+    if v.inode_size > 128 and 128 + ex + 4 <= len(n.raw):
+        if u32le(n.raw, 128 + ex) == XATTR_MAGIC:
+            _xattr_entries(v, n.raw, 128 + ex + 4, 128 + ex + 4, out)
+    if n.file_acl != 0:
+        d: list[int] = _block(v, n.file_acl)
+        if u32le(d, 0) != XATTR_MAGIC:
+            raise ValueError("ext4: bad xattr block magic")
+        _xattr_entries(v, d, 32, 0, out)
+    return out
+
+
+def xattr_find(attrs: list[Xattr], name: str) -> int:
+    """Index of attribute `name` or -1."""
+    i: int = 0
+    while i < len(attrs):
+        if attrs[i].name == name:
+            return i
+        i += 1
+    return -1
+
+
+def selinux_label(attrs: list[Xattr]) -> str:
+    """The `security.selinux` context text, or empty."""
+    i: int = xattr_find(attrs, "security.selinux")
+    if i < 0:
+        return ""
+    val: list[int] = attrs[i].value
+    n: int = len(val)
+    while n > 0 and val[n - 1] == 0:
+        n -= 1
+    return str_of(val, 0, n)
+
+
+# ---------------------------------------------------------------- directories
+
+def _parse_dirents(d: list[int], start: int, stop: int, out: list[DirEntry]) -> None:
+    p: int = start
+    while p + 8 <= stop:
+        ino: int = u32le(d, p)
+        rec: int = u16le(d, p + 4)
+        nlen: int = d[p + 6]
+        ft: int = d[p + 7]
+        if rec < 8 or rec % 4 != 0 or p + rec > stop or 8 + nlen > rec:
+            raise ValueError("ext4: corrupt directory entry")
+        if ino != 0 and nlen > 0:
+            e: DirEntry = DirEntry()
+            e.ino = ino
+            e.file_type = ft
+            e.name = str_of(d, p + 8, nlen)
+            out.append(e)
+        p += rec
+
+
+def ext4_read_dir(v: Ext4Fs, n: Inode) -> list[DirEntry]:
+    """Entries of a directory inode, including `.` and `..`."""
+    if (n.mode & S_IFMT) != S_IFDIR:
+        raise ValueError("ext4: not a directory")
+    out: list[DirEntry] = []
+    if (n.flags & FL_INLINE_DATA) != 0:
+        d: list[int] = _inline_data(v, n)
+        if len(d) < 4:
+            raise ValueError("ext4: inline directory is too short")
+        dot: DirEntry = DirEntry()
+        dot.ino = n.ino
+        dot.file_type = FT_DIR
+        dot.name = "."
+        out.append(dot)
+        dd: DirEntry = DirEntry()
+        dd.ino = u32le(d, 0)
+        dd.file_type = FT_DIR
+        dd.name = ".."
+        out.append(dd)
+        first: int = len(n.block)
+        if len(d) < first:
+            first = len(d)
+        _parse_dirents(n.block, 4, first, out)
+        if len(d) > 60:
+            _parse_dirents(d, 60, len(d), out)
+        return out
+    if n.size > 1073741824:
+        raise ValueError("ext4: directory is too large")
+    d2: list[int] = ext4_read_range(v, n, 0, n.size)
+    bs: int = v.block_size
+    b: int = 0
+    while b * bs < len(d2):
+        stop: int = (b + 1) * bs
+        if stop > len(d2):
+            stop = len(d2)
+        _parse_dirents(d2, b * bs, stop, out)
+        b += 1
+    return out
+
+
+def ext4_lookup(v: Ext4Fs, path: str) -> int:
+    """Inode number of `path` (symlinks are not followed), or -1 when missing."""
+    ino: int = ROOT_INO
+    for part in path.replace("\\", "/").split("/"):
+        if part == "" or part == ".":
+            continue
+        n: Inode = ext4_inode(v, ino)
+        if (n.mode & S_IFMT) != S_IFDIR:
+            return -1
+        found: int = -1
+        for e in ext4_read_dir(v, n):
+            if e.name == part:
+                found = e.ino
+                break
+        if found < 0:
+            return -1
+        ino = found
+    return ino
+
+
+def ext4_read_path(v: Ext4Fs, path: str) -> list[int]:
+    """Whole content of the file at `path`; raises ValueError when missing."""
+    ino: int = ext4_lookup(v, path)
+    if ino < 0:
+        raise ValueError("ext4: no such file: " + path)
+    return ext4_read_inode(v, ext4_inode(v, ino))
+
+
+def make_entry(v: Ext4Fs, n: Inode, path: str) -> Ext4Entry:
+    """Build the listing record of an inode (attributes and symlink target read)."""
+    e: Ext4Entry = Ext4Entry()
+    e.path = path
+    e.ino = n.ino
+    e.kind = inode_kind(n)
+    e.mode = n.mode & 0xFFF
+    e.uid = n.uid
+    e.gid = n.gid
+    e.mtime = n.mtime
+    e.atime = n.atime
+    e.ctime = n.ctime
+    e.size = n.size
+    e.nlink = n.links
+    if e.kind == "chr" or e.kind == "blk":
+        r: list[int] = inode_rdev(n)
+        e.rdev_major = r[0]
+        e.rdev_minor = r[1]
+        e.size = 0
+    if e.kind == "fifo" or e.kind == "sock":
+        e.size = 0
+    e.xattrs = ext4_xattrs(v, n)
+    e.selabel = selinux_label(e.xattrs)
+    if e.kind == "symlink":
+        e.target = ext4_readlink(v, n)
+        e.size = len(bytes_of(e.target))
+    return e
+
+
+def _walk_dir(v: Ext4Fs, dn: Inode, prefix: str, out: list[Ext4Entry], seen: dict[str, int], dirs: dict[str, bool], depth: int) -> None:
+    if depth > MAX_DEPTH:
+        raise ValueError("ext4: directory tree is too deep")
+    ents: list[DirEntry] = ext4_read_dir(v, dn)
+    for de in ents:
+        if de.name == "." or de.name == "..":
+            continue
+        path: str = de.name
+        if prefix != "":
+            path = prefix + "/" + de.name
+        if v.lenient:
+            try:
+                _walk_one(v, de, path, out, seen, dirs, depth)
+            except ValueError as err:
+                v.errors.append(path + ": " + str(err))
+        else:
+            _walk_one(v, de, path, out, seen, dirs, depth)
+
+
+def _walk_one(v: Ext4Fs, de: DirEntry, path: str, out: list[Ext4Entry], seen: dict[str, int], dirs: dict[str, bool], depth: int) -> None:
+    if de.name.find("/") >= 0:
+        raise ValueError("ext4: directory entry name contains a slash")
+    n: Inode = ext4_inode(v, de.ino)
+    e: Ext4Entry = make_entry(v, n, path)
+    if e.kind == "unknown":
+        return
+    if e.kind == "dir":
+        if str(de.ino) in dirs:
+            raise ValueError("ext4: directory loop at " + path)
+        dirs[str(de.ino)] = True
+        out.append(e)
+        _walk_dir(v, n, path, out, seen, dirs, depth + 1)
+    else:
+        if e.kind != "symlink" and str(de.ino) in seen:
+            e.link_of = out[seen[str(de.ino)]].path
+        elif e.kind != "symlink" and n.links > 1:
+            seen[str(de.ino)] = len(out)
+        out.append(e)
+
+
+def ext4_walk(v: Ext4Fs) -> list[Ext4Entry]:
+    """Every path of the tree in directory order, root (`.`) first. Raises
+    ValueError for a corrupt directory or a loop."""
+    out: list[Ext4Entry] = []
+    rn: Inode = ext4_inode(v, ROOT_INO)
+    if (rn.mode & S_IFMT) != S_IFDIR:
+        raise ValueError("ext4: root inode is not a directory")
+    out.append(make_entry(v, rn, "."))
+    dirs: dict[str, bool] = {}
+    dirs[str(ROOT_INO)] = True
+    seen: dict[str, int] = {}
+    _walk_dir(v, rn, "", out, seen, dirs, 0)
+    return out
+
+
+def ext4_summary(v: Ext4Fs) -> str:
+    """One-line description of the filesystem."""
+    return "ext4 label='" + v.label + "' uuid=" + v.uuid + " block=" + str(v.block_size) + " blocks=" + str(v.blocks_count) + " inodes=" + str(v.inodes_count) + " inode_size=" + str(v.inode_size) + " groups=" + str(v.group_count)
+
+
+def ext4_unsafe_name(name: str) -> bool:
+    """True for a path that must not be written below an output folder."""
+    if len(name) == 0 or name[0] == "/" or name[0] == "\\":
+        return True
+    for ch in name:
+        o: int = ord(ch)
+        if o < 32 or ch == ":" or ch == "\\" or ch == "<" or ch == ">" or ch == "\"" or ch == "|" or ch == "?" or ch == "*":
+            return True
+    for part in name.split("/"):
+        if part == ".." or part == "" or (part == "." and name != "."):
+            return True
+        if part == ".":
+            continue
+        if part[len(part) - 1] == "." or part[len(part) - 1] == " ":
+            return True
+        stem: str = part.split(".")[0].lower()
+        if stem == "con" or stem == "prn" or stem == "aux" or stem == "nul":
+            return True
+        if len(stem) == 4 and (stem[0:3] == "com" or stem[0:3] == "lpt") and stem[3] >= "1" and stem[3] <= "9":
+            return True
+    return False

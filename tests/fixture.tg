@@ -1,0 +1,200 @@
+"""Builds a tiny hand-made ext4 image (block size 1024, one group) used by the tests.
+It is written from the on-disk layout, independently of the module's reader."""
+
+BS: int = 1024
+INODE_TABLE: int = 5
+INODE_SIZE: int = 256
+
+
+def p16(img: list[int], off: int, v: int) -> None:
+    img[off] = v & 255
+    img[off + 1] = (v >> 8) & 255
+
+
+def p32(img: list[int], off: int, v: int) -> None:
+    img[off] = v & 255
+    img[off + 1] = (v >> 8) & 255
+    img[off + 2] = (v >> 16) & 255
+    img[off + 3] = (v >> 24) & 255
+
+
+def putb(img: list[int], off: int, data: list[int]) -> None:
+    i: int = 0
+    while i < len(data):
+        img[off + i] = data[i]
+        i += 1
+
+
+def text(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+def pattern(blk: int, n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append((blk * 7 + i) & 255)
+        i += 1
+    return out
+
+
+def inode_off(ino: int) -> int:
+    return INODE_TABLE * BS + (ino - 1) * INODE_SIZE
+
+
+def set_inode(img: list[int], ino: int, mode: int, size: int, flags: int, links: int, area: list[int]) -> None:
+    o: int = inode_off(ino)
+    p16(img, o, mode)
+    p16(img, o + 2, 1000 + ino)
+    p32(img, o + 4, size & 0xFFFFFFFF)
+    p32(img, o + 8, 1700000000)
+    p32(img, o + 12, 1700000001)
+    p32(img, o + 16, 1700000002)
+    p16(img, o + 0x18, 2000 + ino)
+    p16(img, o + 0x1A, links)
+    p32(img, o + 0x20, flags)
+    putb(img, o + 0x28, area)
+    p32(img, o + 0x6C, size >> 32)
+    p16(img, o + 0x80, 32)
+
+
+def leaf_area(entries: list[int]) -> list[int]:
+    """Extent area for quads (logical, length field, physical)."""
+    out: list[int] = []
+    n: int = len(entries) // 3
+    out.append(0x0A)
+    out.append(0xF3)
+    out.append(n & 255)
+    out.append(0)
+    out.append(4)
+    out.append(0)
+    out.append(0)
+    out.append(0)
+    out.extend([0, 0, 0, 0])
+    i: int = 0
+    while i < n:
+        a: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        p32(a, 0, entries[i * 3])
+        p16(a, 4, entries[i * 3 + 1])
+        p16(a, 6, 0)
+        p32(a, 8, entries[i * 3 + 2])
+        out.extend(a)
+        i += 1
+    while len(out) < 60:
+        out.append(0)
+    return out
+
+
+def dir_block(inos: list[int], names: list[str], fts: list[int]) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < len(names):
+        nm: list[int] = text(names[i])
+        rec: int = (8 + len(nm) + 3) & ~3
+        if i == len(names) - 1:
+            rec = BS - len(out)
+        e: list[int] = [0] * rec
+        p32(e, 0, inos[i])
+        p16(e, 4, rec)
+        e[6] = len(nm)
+        e[7] = fts[i]
+        putb(e, 8, nm)
+        out.extend(e)
+        i += 1
+    return out
+
+
+def build() -> list[int]:
+    img: list[int] = [0] * (64 * BS)
+    sb: int = 1024
+    p32(img, sb + 0x00, 32)
+    p32(img, sb + 0x04, 64)
+    p32(img, sb + 0x14, 1)
+    p32(img, sb + 0x18, 0)
+    p32(img, sb + 0x20, 8192)
+    p32(img, sb + 0x28, 32)
+    p16(img, sb + 0x38, 0xEF53)
+    p16(img, sb + 0x3A, 1)
+    p32(img, sb + 0x4C, 1)
+    p16(img, sb + 0x58, 256)
+    p32(img, sb + 0x5C, 0)
+    p32(img, sb + 0x60, 0x2 | 0x40 | 0x8000)
+    p32(img, sb + 0x64, 0x1 | 0x2 | 0x40)
+    putb(img, sb + 0x68, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    putb(img, sb + 0x78, text("testfs"))
+    gd: int = 2 * BS
+    p32(img, gd + 0, 3)
+    p32(img, gd + 4, 4)
+    p32(img, gd + 8, INODE_TABLE)
+    # 11: hello.txt, one extent, in-inode security.selinux
+    putb(img, 13 * BS, text("hello ext4\n"))
+    set_inode(img, 11, 0x81A4, 11, 0x80000, 2, leaf_area([0, 1, 13]))
+    o11: int = inode_off(11) + 128 + 32
+    p32(img, o11, 0xEA020000)
+    img[o11 + 4] = 7
+    img[o11 + 5] = 6
+    p16(img, o11 + 6, 32)
+    p32(img, o11 + 12, 19)
+    putb(img, o11 + 20, text("selinux"))
+    putb(img, o11 + 4 + 32, text("u:object_r:test:s0"))
+    # 12: fast symlink
+    set_inode(img, 12, 0xA1FF, 9, 0, 1, text("hello.txt"))
+    # 13: block map file, 14 blocks with a hole at block 3, xattr block 36
+    area: list[int] = [0] * 60
+    i: int = 0
+    while i < 12:
+        if i != 3:
+            p32(area, i * 4, 14 + i)
+            putb(img, (14 + i) * BS, pattern(14 + i, BS))
+        i += 1
+    p32(area, 48, 26)
+    p32(img, 26 * BS, 27)
+    p32(img, 26 * BS + 4, 28)
+    putb(img, 27 * BS, pattern(27, BS))
+    putb(img, 28 * BS, pattern(28, BS))
+    set_inode(img, 13, 0x81ED, 14 * BS, 0, 1, area)
+    p32(img, inode_off(13) + 0x68, 36)
+    xb: int = 36 * BS
+    p32(img, xb, 0xEA020000)
+    p32(img, xb + 4, 1)
+    p32(img, xb + 8, 1)
+    img[xb + 32] = 10
+    img[xb + 33] = 6
+    p16(img, xb + 34, BS - 20)
+    p32(img, xb + 40, 20)
+    putb(img, xb + 48, text("capability"))
+    putb(img, xb + BS - 20, [1, 0, 0, 2, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    # 14: depth 1 extent tree, leaf block 29
+    ia: list[int] = [0x0A, 0xF3, 1, 0, 4, 0, 1, 0, 0, 0, 0, 0]
+    ie: list[int] = [0, 0, 0, 0, 29, 0, 0, 0, 0, 0, 0, 0]
+    ia.extend(ie)
+    while len(ia) < 60:
+        ia.append(0)
+    set_inode(img, 14, 0x81A4, 5 * BS, 0x80000, 1, ia)
+    leaf: list[int] = leaf_area([0, 2, 30, 4, 32769, 32])
+    putb(img, 29 * BS, leaf[0:12])
+    putb(img, 29 * BS + 12, leaf[12:36])
+    p16(img, 29 * BS + 4, 84)
+    putb(img, 30 * BS, pattern(30, BS))
+    putb(img, 31 * BS, pattern(31, BS))
+    putb(img, 32 * BS, pattern(99, BS))
+    # 15: inline data
+    set_inode(img, 15, 0x81A4, 50, 0x10000000, 1, text("inline data, fifty bytes long: 0123456789abcdefgh"))
+    # 16: slow symlink, 80 characters, block 33
+    long_target: str = "/system/very/long/symlink/target/that/does/not/fit/in/the/inode/area/at/all/x"
+    putb(img, 33 * BS, text(long_target))
+    set_inode(img, 16, 0xA1FF, len(long_target), 0x80000, 1, leaf_area([0, 1, 33]))
+    # 17: sub directory, block 34
+    set_inode(img, 17, 0x41ED, BS, 0x80000, 2, leaf_area([0, 1, 34]))
+    putb(img, 34 * BS, dir_block([17, 2, 11], [".", "..", "link"], [2, 2, 1]))
+    # 18: character device 1:3
+    area18: list[int] = [0] * 60
+    p32(area18, 0, (1 << 8) | 3)
+    set_inode(img, 18, 0x21B6, 0, 0, 1, area18)
+    # 2: root directory, block 35
+    set_inode(img, 2, 0x41ED, BS, 0x80000, 3, leaf_area([0, 1, 35]))
+    putb(img, 35 * BS, dir_block([2, 2, 11, 12, 13, 14, 15, 16, 17, 18], [".", "..", "hello.txt", "sl", "big", "ext", "inl", "slow", "sub", "null"], [2, 2, 1, 7, 1, 1, 1, 7, 2, 3]))
+    return img

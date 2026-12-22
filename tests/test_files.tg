@@ -1,0 +1,128 @@
+import tigrfs_windows as fs
+from ext4 import Ext4Fs, Ext4Entry, ext4_walk, ext4_summary
+from ext4.files import ext4_file_open, ext4_file_extract, ext4_file_list, ext4_file_read, FileSource
+import fixture
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+def raises_open(path: str) -> bool:
+    try:
+        ext4_file_open(path)
+    except ValueError:
+        return True
+    return False
+
+
+def raises_extract(path: str, out: str) -> bool:
+    try:
+        ext4_file_extract(path, out)
+    except ValueError:
+        return True
+    return False
+
+
+t: Test = Test()
+work: str = fs.make_temp_dir("", "ext4-test-")
+img: list[int] = fixture.build()
+path: str = fs.path_join(work, "fx.img")
+fs.write_file(path, img)
+
+v: Ext4Fs = ext4_file_open(path)
+t.ok(v.label == "testfs", "open file")
+es: list[Ext4Entry] = ext4_file_list(path)
+t.ok(len(es) == 10, "list file")
+t.ok(ext4_file_read(path, "hello.txt") == fixture.text("hello ext4\n"), "read file")
+big: list[int] = ext4_file_read(path, "big")
+t.ok(len(big) == 14 * 1024 and big[0:1024] == fixture.pattern(14, 1024), "read big")
+
+# an image inside a bigger file
+pre: list[int] = [0xAA] * 3000
+pre.extend(img)
+path2: str = fs.path_join(work, "pre.img")
+fs.write_file(path2, pre)
+v2: Ext4Fs = ext4_file_open(path2, 3000)
+t.ok(v2.label == "testfs" and len(ext4_walk(v2)) == 10, "image at an offset")
+t.ok(raises_open(path2), "offset 0 is not an image")
+fs.write_file(fs.path_join(work, "junk.img"), [7] * 5000)
+t.ok(raises_open(fs.path_join(work, "junk.img")), "junk file")
+
+# extraction
+out: str = fs.path_join(work, "out")
+n: int = ext4_file_extract(path, out)
+t.ok(n == 10, "extract count")
+root: str = fs.path_join(out, "rootfs")
+t.ok(fs.read_file(fs.path_join(root, "hello.txt")) == fixture.text("hello ext4\n"), "extracted hello")
+t.ok(fs.file_size(fs.path_join(root, "big")) == 14 * 1024, "extracted big size")
+t.ok(fs.read_file(fs.path_join(root, "big"))[3 * 1024:4 * 1024] == [0] * 1024, "extracted hole")
+t.ok(fs.is_dir(fs.path_join(root, "sub")), "extracted dir")
+t.ok(not fs.exists(fs.path_join(root, "sl")), "symlink only in the manifest")
+t.ok(not fs.exists(fs.path_join(root, "sub\\link")), "hard link only in the manifest")
+man: str = fs.read_text(fs.path_join(out, "ext4.txt"))
+lines: list[str] = man.split("\n")
+t.ok(lines[0] == "ext4 1" and lines[1] == "block_size=1024", "manifest header")
+t.ok(man.find("symlink\t511\t1012\t2012\t1700000002\t9\t1\t0\t0\tsl\thello.txt") >= 0, "manifest symlink")
+t.ok(man.find("hardlink\t420\t1011\t2011\t1700000002\t11\t2\t0\t0\tsub/link\thello.txt") >= 0, "manifest hard link")
+t.ok(man.find("chr\t438\t1018\t2018\t1700000002\t0\t1\t1\t3\tnull\t") >= 0, "manifest device")
+t.ok(man.find("x\tsecurity.selinux\t753a6f626a6563745f723a746573743a733000") >= 0, "manifest selinux xattr")
+t.ok(man.find("x\tsecurity.capability\t0100000200000020") >= 0, "manifest capability xattr")
+
+# unsafe names are refused
+bad: list[int] = img[0:len(img)]
+bad[35 * 1024 + 12 + 12 + 8] = 58
+p3: str = fs.path_join(work, "bad.img")
+fs.write_file(p3, bad)
+t.ok(raises_extract(p3, fs.path_join(work, "out2")), "colon in a name is refused")
+bad2: list[int] = img[0:len(img)]
+bad2[35 * 1024 + 44 + 8] = 115
+bad2[35 * 1024 + 44 + 9] = 46
+p4: str = fs.path_join(work, "bad2.img")
+fs.write_file(p4, bad2)
+t.ok(raises_extract(p4, fs.path_join(work, "out3")), "a name with a trailing dot is refused")
+bad3: list[int] = img[0:len(img)]
+bad3[35 * 1024 + 24 + 8] = 47
+p5: str = fs.path_join(work, "bad3.img")
+fs.write_file(p5, bad3)
+t.ok(raises_extract(p5, fs.path_join(work, "out4")), "a slash inside a name is refused")
+t.ok(not fs.exists(fs.path_join(work, "hello.txt")), "nothing written outside the folder")
+
+# real images, when the machine has them
+real: str = "E:\\github\\AOSP_16_R2\\temp\\g990e_super\\partitions\\odm.img"
+if fs.is_file(real):
+    rv: Ext4Fs = ext4_file_open(real)
+    t.ok(rv.label == "odm" and rv.block_size == 4096, "real odm")
+    re: list[Ext4Entry] = ext4_walk(rv)
+    t.ok(len(re) == 14, "real odm entries")
+    ok1: bool = False
+    for e in re:
+        if e.path == "etc/build.prop" and e.selabel == "u:object_r:vendor_configs_file:s0" and e.size == 863:
+            ok1 = True
+    t.ok(ok1, "real odm build.prop")
+    t.ok(ext4_file_read(real, "etc/build.prop")[1:20] == fixture.text("ro.odm.product.cpu."), "real odm content")
+    sp: list[int] = ext4_file_read(real, "etc/selinux/precompiled_sepolicy")
+    t.ok(len(sp) == 1013178 and sp[0] == 0x8C and sp[1] == 0xFF and sp[2] == 0x7C and sp[3] == 0xF9, "real sepolicy magic")
+real2: str = "E:\\github\\AOSP_16_R2\\temp\\g990e_super\\partitions\\vendor.img"
+if fs.is_file(real2):
+    vv: Ext4Fs = ext4_file_open(real2)
+    ve: list[Ext4Entry] = ext4_walk(vv)
+    t.ok(len(ve) == 1961, "real vendor entries " + str(len(ve)))
+    t.ok(len(vv.errors) == 0, "real vendor has no errors")
+
+fs.remove_all(work)
+print("passed " + str(t.passed) + " failed " + str(t.failed))
+if t.failed > 0:
+    raise ValueError("tests failed")

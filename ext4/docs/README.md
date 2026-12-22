@@ -1,0 +1,33 @@
+# ext4
+
+Read and extract ext4 filesystem images (Android partitions). Data are `list[int]` byte values; images are read by range, never loaded whole.
+
+## Contents
+
+- [Quick start](quick-start.md)
+- [Manifest format](manifest.md)
+
+## API (`import ext4`)
+
+| Function | What it does |
+| --- | --- |
+| `ext4_open(src) -> Ext4Fs` | open a filesystem behind an `Ext4Source`; raises `ValueError` |
+| `ext4_open_bytes(data) -> Ext4Fs` | open an image held in memory |
+| `ext4_walk(v) -> list[Ext4Entry]` | every path with kind, mode, uid, gid, times, size, link target, SELinux label, xattrs, hard-link info |
+| `ext4_lookup(v, path) -> int` | inode number or -1 |
+| `ext4_inode(v, ino) -> Inode` | parsed inode |
+| `ext4_read_range(v, inode, off, n)` / `ext4_read_inode(v, inode)` / `ext4_read_path(v, path)` | file content |
+| `ext4_read_dir(v, inode) -> list[DirEntry]` | directory entries |
+| `ext4_readlink(v, inode) -> str` | symlink target |
+| `ext4_xattrs(v, inode) -> list[Xattr]` | extended attributes (`security.selinux`, `security.capability`, ...) |
+| `ext4_unsafe_name(path)` | true for paths that must not be extracted |
+
+`v.lenient = True` makes `ext4_walk` skip unreadable subtrees and list them in `v.errors` instead of raising (useful for truncated images).
+
+## API (`import ext4.files`, needs `tigr_fs`)
+
+| Function | What it does |
+| --- | --- |
+| `ext4_file_open(path, base=0) -> Ext4Fs` | open an image file (or a partition at byte `base`) by range reads |
+| `ext4_file_list(path)` / `ext4_file_read(path, inner)` | list / read |
+| `ext4_file_extract(path, dir)` / `ext4_extract(v, dir)` | extract to `dir\rootfs` plus `dir\ext4.txt` |

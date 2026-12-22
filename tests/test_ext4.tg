@@ -1,0 +1,213 @@
+from ext4 import Ext4Fs, Ext4Entry, Inode, DirEntry, Xattr, MemSource
+from ext4 import ext4_open_bytes, ext4_walk, ext4_lookup, ext4_inode, ext4_read_inode, ext4_read_range, ext4_read_path
+from ext4 import ext4_read_dir, ext4_readlink, ext4_xattrs, ext4_unsafe_name, hex_of, bytes_of_hex, inode_extents, selinux_label, xattr_find, bytes_of
+import fixture
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+def opens(data: list[int]) -> bool:
+    try:
+        ext4_open_bytes(data)
+    except ValueError:
+        return True
+    return False
+
+
+def walks(data: list[int]) -> bool:
+    """True when opening and walking raises ValueError."""
+    try:
+        v: Ext4Fs = ext4_open_bytes(data)
+        ext4_walk(v)
+    except ValueError:
+        return True
+    return False
+
+
+def find(es: list[Ext4Entry], path: str) -> int:
+    i: int = 0
+    while i < len(es):
+        if es[i].path == path:
+            return i
+        i += 1
+    return -1
+
+
+def read_fails(v: Ext4Fs, ino: int) -> bool:
+    try:
+        ext4_read_inode(v, ext4_inode(v, ino))
+    except ValueError:
+        return True
+    return False
+
+
+t: Test = Test()
+img: list[int] = fixture.build()
+BS: int = 1024
+
+v: Ext4Fs = ext4_open_bytes(img)
+t.ok(v.block_size == 1024, "block size")
+t.ok(v.blocks_count == 64, "blocks")
+t.ok(v.inodes_count == 32, "inodes")
+t.ok(v.label == "testfs", "label")
+t.ok(v.uuid == "01020304-0506-0708-090a-0b0c0d0e0f10", "uuid " + v.uuid)
+t.ok(v.group_count == 1, "groups")
+t.ok(v.inode_size == 256, "inode size")
+
+es: list[Ext4Entry] = ext4_walk(v)
+t.ok(len(es) == 10, "entry count " + str(len(es)))
+t.ok(es[0].path == "." and es[0].kind == "dir", "root first")
+t.ok(es[1].path == "hello.txt", "directory order")
+h: int = find(es, "hello.txt")
+t.ok(es[h].kind == "file" and es[h].size == 11 and es[h].mode == 420, "hello mode")
+t.ok(es[h].uid == 1011 and es[h].gid == 2011, "hello owner")
+t.ok(es[h].mtime == 1700000002 and es[h].ctime == 1700000001 and es[h].atime == 1700000000, "times")
+t.ok(es[h].selabel == "u:object_r:test:s0", "selinux label '" + es[h].selabel + "'")
+t.ok(es[h].nlink == 2, "nlink")
+t.ok(ext4_read_path(v, "hello.txt") == fixture.text("hello ext4\n"), "hello content")
+l: int = find(es, "sub/link")
+t.ok(l >= 0 and es[l].link_of == "hello.txt", "hard link detected")
+t.ok(es[find(es, "sub")].kind == "dir", "sub dir")
+t.ok(ext4_read_path(v, "sub/link") == fixture.text("hello ext4\n"), "hard link content")
+
+sl: int = find(es, "sl")
+t.ok(es[sl].kind == "symlink" and es[sl].target == "hello.txt" and es[sl].size == 9, "fast symlink")
+sw: int = find(es, "slow")
+t.ok(es[sw].kind == "symlink" and es[sw].target == "/system/very/long/symlink/target/that/does/not/fit/in/the/inode/area/at/all/x", "slow symlink")
+t.ok(es[sw].size == len(es[sw].target), "slow symlink size " + str(es[sw].size))
+
+nl: int = find(es, "null")
+t.ok(es[nl].kind == "chr" and es[nl].rdev_major == 1 and es[nl].rdev_minor == 3, "char device")
+
+# block map file with a hole and an indirect block
+big: Inode = ext4_inode(v, ext4_lookup(v, "big"))
+t.ok(big.size == 14 * BS, "big size")
+d: list[int] = ext4_read_inode(v, big)
+t.ok(len(d) == 14 * BS, "big length")
+t.ok(d[0:BS] == fixture.pattern(14, BS), "big block 0")
+t.ok(d[3 * BS:4 * BS] == [0] * BS, "big hole")
+t.ok(d[4 * BS:5 * BS] == fixture.pattern(18, BS), "big block 4")
+t.ok(d[12 * BS:13 * BS] == fixture.pattern(27, BS), "big indirect 12")
+t.ok(d[13 * BS:14 * BS] == fixture.pattern(28, BS), "big indirect 13")
+t.ok(ext4_read_range(v, big, 3 * BS - 5, 10) == fixture.pattern(16, BS)[BS - 5:BS] + [0] * 5, "range across a hole")
+t.ok(ext4_read_range(v, big, 14 * BS - 3, 100) == fixture.pattern(28, BS)[BS - 3:BS], "range clipped at the end")
+t.ok(ext4_read_range(v, big, 14 * BS, 10) == [], "range past the end")
+bi: int = find(es, "big")
+t.ok(xattr_find(es[bi].xattrs, "security.capability") >= 0, "xattr block present")
+cap: Xattr = es[bi].xattrs[xattr_find(es[bi].xattrs, "security.capability")]
+t.ok(cap.value == [1, 0, 0, 2, 0, 0, 0, 32] + [0] * 12, "capability value " + hex_of(cap.value))
+
+# extent tree of depth 1, a hole and an uninitialized extent
+ex: Inode = ext4_inode(v, ext4_lookup(v, "ext"))
+e4: list[int] = ext4_read_inode(v, ex)
+t.ok(len(e4) == 5 * BS, "ext length")
+t.ok(e4[0:BS] == fixture.pattern(30, BS) and e4[BS:2 * BS] == fixture.pattern(31, BS), "ext data")
+t.ok(e4[2 * BS:5 * BS] == [0] * (3 * BS), "ext hole and uninitialized extent read as zero")
+q: list[int] = inode_extents(v, ex)
+t.ok(len(q) == 8 and q[0] == 0 and q[1] == 2 and q[3] == 30 and q[4] == 4 and q[5] == 1 and q[6] == 1, "extent quads")
+
+# inline data
+inl: list[int] = ext4_read_path(v, "inl")
+t.ok(len(inl) == 50 and inl[0:6] == fixture.text("inline"), "inline data")
+
+# lookup and listing
+t.ok(ext4_lookup(v, "/") == 2 and ext4_lookup(v, "") == 2, "lookup root")
+t.ok(ext4_lookup(v, "sub/link") == 11, "lookup nested")
+t.ok(ext4_lookup(v, "nope") == -1 and ext4_lookup(v, "hello.txt/x") == -1, "lookup missing")
+rd: list[DirEntry] = ext4_read_dir(v, ext4_inode(v, 2))
+t.ok(len(rd) == 10 and rd[0].name == "." and rd[3].name == "sl" and rd[3].file_type == 7, "read_dir")
+t.ok(bytes_of_hex("00ff7a") == [0, 255, 122] and hex_of([0, 255, 122]) == "00ff7a", "hex helpers")
+t.ok(bytes_of("é") == [195, 169], "utf8 bytes")
+
+# names
+t.ok(ext4_unsafe_name("../x") and ext4_unsafe_name("a/../b") and ext4_unsafe_name("/abs") and ext4_unsafe_name("a:b") and ext4_unsafe_name("a\\b") and ext4_unsafe_name(""), "unsafe names")
+t.ok(not ext4_unsafe_name("system/bin/sh") and not ext4_unsafe_name(".") and not ext4_unsafe_name("lost+found"), "safe names")
+t.ok(ext4_unsafe_name("a/NUL.txt") and ext4_unsafe_name("com1") and not ext4_unsafe_name("console"), "windows device names")
+t.ok(ext4_unsafe_name("dir/tail.") and ext4_unsafe_name("a//b"), "unsafe trailing dot, empty part")
+
+# broken inputs
+t.ok(opens([]), "empty image")
+t.ok(opens([0] * 4096), "zero image")
+t.ok(opens(img[0:1500]), "short image")
+bad: list[int] = img[0:len(img)]
+bad[1024 + 0x38] = 0
+t.ok(opens(bad), "bad magic")
+bad = img[0:len(img)]
+bad[1024 + 0x60] = 0x03
+t.ok(opens(bad), "compression flag refused")
+bad = img[0:len(img)]
+bad[1024 + 0x18] = 9
+t.ok(opens(bad), "huge block size")
+bad = img[0:len(img)]
+bad[1024 + 0x20] = 0
+bad[1024 + 0x21] = 0
+t.ok(opens(bad), "zero blocks per group")
+bad = img[0:len(img)]
+bad[2 * BS + 8] = 200
+t.ok(opens(bad), "inode table outside the image")
+
+# corrupt directory: rec_len of the first entry of the root block
+bad = img[0:len(img)]
+bad[35 * BS + 4] = 3
+t.ok(walks(bad), "corrupt directory entry")
+# directory loop: sub points back to root through an entry
+bad = img[0:len(img)]
+bad[34 * BS + 24] = 2
+bad[34 * BS + 25] = 0
+t.ok(walks(bad), "directory loop")
+# extent header magic broken
+bad = img[0:len(img)]
+bad[5 * BS + 13 * 256 + 0x28] = 0
+t.ok(read_fails(ext4_open_bytes(bad), 14), "bad extent magic")
+# extent pointing outside the image
+bad = img[0:len(img)]
+bad[5 * BS + 10 * 256 + 0x28 + 12 + 8] = 250
+t.ok(read_fails(ext4_open_bytes(bad), 11), "extent outside the image")
+# truncated image: data blocks cut away
+cut: Ext4Fs = ext4_open_bytes(img[0:20 * BS])
+t.ok(read_fails(cut, 13), "truncated image fails to read")
+t.ok(walks(img[0:20 * BS]), "truncated image walk")
+bad = img[0:len(img)]
+bad[34 * BS + 4] = 3
+cutw: Ext4Fs = ext4_open_bytes(bad)
+cutw.lenient = True
+ce: list[Ext4Entry] = ext4_walk(cutw)
+t.ok(len(cutw.errors) >= 1, "lenient walk records errors")
+t.ok(len(ce) >= 1, "lenient walk keeps the rest")
+# huge file size claims are clipped by the mapping, not allocated
+bad = img[0:len(img)]
+bad[5 * BS + 10 * 256 + 4 + 3] = 0x40
+v2: Ext4Fs = ext4_open_bytes(bad)
+t.ok(ext4_inode(v2, 11).size > 1000000000, "large size parsed")
+# bad inode number
+t.ok(not read_fails(v, 11), "valid read")
+bi2: bool = False
+try:
+    ext4_inode(v, 99)
+except ValueError:
+    bi2 = True
+t.ok(bi2, "inode out of range")
+bi3: bool = False
+try:
+    ext4_read_dir(v, ext4_inode(v, 11))
+except ValueError:
+    bi3 = True
+t.ok(bi3, "read_dir of a file")
+
+print("passed " + str(t.passed) + " failed " + str(t.failed))
+if t.failed > 0:
+    raise ValueError("tests failed")
