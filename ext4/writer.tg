@@ -1,0 +1,1340 @@
+"""Build an ext4 image from a list of entries (pure Tigr, written from the ext4 Disk Layout).
+
+The image looks like what Android's make_ext4fs/mke2fs produce for a read-only
+partition: block size 4096 (1024 and 2048 work too), 256-byte inodes with 32
+extra bytes, extents, sparse_super, large_file, huge_file, dir_nlink,
+extra_isize and ext_attr, no journal, no resize inode, no checksums, each group
+laid out as [superblock + descriptors (sparse_super groups)] [block bitmap]
+[inode bitmap] [inode table] [data]. Files are laid out contiguously one group
+after the other, so free blocks are never written and `ext4_regions` lists
+exactly the byte ranges that hold data (for a sparse image writer).
+
+Flow: `ext4_plan(entries, params)` computes the whole layout and the metadata
+blocks in memory; `ext4_write_image(plan, data, sink)` streams metadata and
+file contents (read from a `DataSource`) to an `ImageSink`.
+Entry fields used: path (`.` is the root), kind (file, dir, symlink, chr, blk,
+fifo, sock), mode (permission bits), uid, gid, mtime (also atime/ctime),
+size (files), target (symlinks), rdev_major/rdev_minor, xattrs, selabel (stored
+as `security.selinux` when no such xattr is given) and link_of (the path of the
+first hard link; the entry then shares its inode). Missing parent directories
+are created (mode 0755, owner 0).
+"""
+
+from ext4 import Ext4Entry, Xattr, put16, put32, bytes_of, bytes_of_hex, hex_of, str_of, u32le
+from ext4 import S_IFDIR, S_IFREG, S_IFLNK, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK, EXT4_MAGIC
+
+PIECE: int = 1048576
+EXTENT_MAX: int = 32768
+
+
+class DataSource:
+    """Gives the content of regular files by path. Subclasses override `read`."""
+
+    def read(self, path: str, off: int, n: int) -> list[int]:
+        return []
+
+
+class MemData(DataSource):
+    """File contents held in memory."""
+    index: dict[str, int]
+    blobs: list[list[int]]
+
+    def __init__(self) -> None:
+        self.index = {}
+        self.blobs = []
+
+    def add(self, path: str, data: list[int]) -> None:
+        self.index[path] = len(self.blobs)
+        self.blobs.append(data)
+
+    def read(self, path: str, off: int, n: int) -> list[int]:
+        if path not in self.index:
+            raise ValueError("ext4: no data for " + path)
+        b: list[int] = self.blobs[self.index[path]]
+        end: int = off + n
+        if end > len(b):
+            end = len(b)
+        if off >= end:
+            return []
+        return b[off:end]
+
+
+class ImageSink:
+    """Receives the image bytes. Subclasses override both methods."""
+
+    def write(self, off: int, data: list[int]) -> None:
+        pass
+
+    def finish(self, total: int) -> None:
+        pass
+
+
+class MemSink(ImageSink):
+    """Collects the image in memory (gaps are zeros)."""
+    data: list[int]
+
+    def __init__(self) -> None:
+        self.data = []
+
+    def write(self, off: int, data: list[int]) -> None:
+        end: int = off + len(data)
+        if end > len(self.data):
+            self.data.extend([0] * (end - len(self.data)))
+        self.data[off:end] = data
+
+    def finish(self, total: int) -> None:
+        if len(self.data) < total:
+            self.data.extend([0] * (total - len(self.data)))
+
+
+class Ext4Params:
+    """Options of the image. `min_blocks` sets a minimum size, `extra_blocks`
+    and `extra_inodes` leave room beyond what the entries need."""
+    block_size: int
+    inode_size: int
+    label: str
+    uuid: list[int]
+    mkfs_time: int
+    min_blocks: int
+    extra_blocks: int
+    extra_inodes: int
+    default_mtime: int
+
+    def __init__(self) -> None:
+        self.block_size = 4096
+        self.inode_size = 256
+        self.label = ""
+        self.uuid = []
+        self.mkfs_time = 0
+        self.min_blocks = 0
+        self.extra_blocks = 0
+        self.extra_inodes = 0
+        self.default_mtime = 0
+
+
+class Ext4Plan:
+    """The computed layout: geometry, metadata blocks (sparse) and file runs."""
+    bs: int
+    inode_size: int
+    blocks_count: int
+    group_count: int
+    ipg: int
+    bpg: int
+    inodes_count: int
+    first_data_block: int
+    free_blocks: int
+    free_inodes: int
+    total_bytes: int
+    meta_idx: dict[int, int]
+    meta_data: list[list[int]]
+    meta_blocks: list[int]
+    file_paths: list[str]
+    file_sizes: list[int]
+    file_runs: list[list[int]]
+    cur_group: int
+    next_block: int
+    group_limit: int
+    data_start: list[int]
+    group_end: list[int]
+
+    def __init__(self) -> None:
+        self.bs = 4096
+        self.inode_size = 256
+        self.blocks_count = 0
+        self.group_count = 0
+        self.ipg = 0
+        self.bpg = 0
+        self.inodes_count = 0
+        self.first_data_block = 0
+        self.free_blocks = 0
+        self.free_inodes = 0
+        self.total_bytes = 0
+        self.meta_idx = {}
+        self.meta_data = []
+        self.meta_blocks = []
+        self.file_paths = []
+        self.file_sizes = []
+        self.file_runs = []
+        self.cur_group = 0
+        self.next_block = 0
+        self.group_limit = 0
+        self.data_start = []
+        self.group_end = []
+
+
+class Manifest:
+    """A parsed `ext4.txt`: the entries and the filesystem settings."""
+    entries: list[Ext4Entry]
+    label: str
+    uuid: list[int]
+    block_size: int
+    inode_size: int
+
+    def __init__(self) -> None:
+        self.entries = []
+        self.label = ""
+        self.uuid = []
+        self.block_size = 4096
+        self.inode_size = 256
+
+
+def ext4_parse_manifest(text: str) -> Manifest:
+    """Parse the manifest written by `ext4.files.ext4_extract`; raises ValueError."""
+    m: Manifest = Manifest()
+    last: int = -1
+    first: bool = True
+    for line in text.split("\n"):
+        ln: str = line
+        if len(ln) > 0 and ln[len(ln) - 1] == "\r":
+            ln = ln[0:len(ln) - 1]
+        if len(ln) == 0:
+            continue
+        if first:
+            first = False
+            if ln != "ext4 1":
+                raise ValueError("ext4: not an ext4 manifest")
+            continue
+        if ln[0:11] == "block_size=":
+            m.block_size = int(ln[11:len(ln)])
+            continue
+        if ln[0:11] == "inode_size=":
+            m.inode_size = int(ln[11:len(ln)])
+            continue
+        if ln[0:6] == "label=":
+            m.label = ln[6:len(ln)]
+            continue
+        if ln[0:5] == "uuid=":
+            m.uuid = bytes_of_hex(ln[5:len(ln)].replace("-", ""))
+            if len(m.uuid) != 16:
+                raise ValueError("ext4: bad uuid in the manifest")
+            continue
+        if ln[0:7] == "blocks=" or ln[0:7] == "inodes=":
+            continue
+        f: list[str] = ln.split("\t")
+        if f[0] == "x":
+            if last < 0 or len(f) < 3:
+                raise ValueError("ext4: stray xattr line in the manifest")
+            a: Xattr = Xattr()
+            a.name = f[1]
+            a.value = bytes_of_hex(f[2])
+            m.entries[last].xattrs.append(a)
+            continue
+        if len(f) < 10:
+            raise ValueError("ext4: bad manifest line")
+        e: Ext4Entry = Ext4Entry()
+        e.kind = f[0]
+        e.mode = int(f[1])
+        e.uid = int(f[2])
+        e.gid = int(f[3])
+        e.mtime = int(f[4])
+        e.atime = e.mtime
+        e.ctime = e.mtime
+        e.size = int(f[5])
+        e.nlink = int(f[6])
+        e.rdev_major = int(f[7])
+        e.rdev_minor = int(f[8])
+        e.path = f[9]
+        tgt: str = ""
+        if len(f) > 10:
+            tgt = f[10]
+        if e.kind == "hardlink":
+            e.kind = "file"
+            e.link_of = tgt
+        elif e.kind == "symlink":
+            e.target = tgt
+        m.entries.append(e)
+        last = len(m.entries) - 1
+    if first:
+        raise ValueError("ext4: empty manifest")
+    return m
+
+
+# ---------------------------------------------------------------- helpers
+
+def _align4(n: int) -> int:
+    return (n + 3) & ~3
+
+
+def _super_group(g: int) -> bool:
+    """sparse_super: groups 0, 1 and powers of 3, 5 and 7 carry a superblock copy."""
+    if g <= 1:
+        return True
+    if g % 2 == 0:
+        return False
+    for b in [3, 5, 7]:
+        x: int = g
+        while x % b == 0:
+            x = x // b
+        if x == 1:
+            return True
+    return False
+
+
+def _slot(p: Ext4Plan, blk: int) -> int:
+    if blk in p.meta_idx:
+        return p.meta_idx[blk]
+    p.meta_idx[blk] = len(p.meta_data)
+    p.meta_data.append([0] * p.bs)
+    p.meta_blocks.append(blk)
+    return p.meta_idx[blk]
+
+
+def _mput(p: Ext4Plan, off: int, data: list[int]) -> None:
+    """Write bytes into the metadata blocks at byte offset `off`."""
+    pos: int = 0
+    while pos < len(data):
+        blk: int = (off + pos) // p.bs
+        inb: int = (off + pos) % p.bs
+        take: int = p.bs - inb
+        if take > len(data) - pos:
+            take = len(data) - pos
+        i: int = _slot(p, blk)
+        p.meta_data[i][inb:inb + take] = data[pos:pos + take]
+        pos += take
+
+
+def _le(v: int, n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append((v >> (8 * i)) & 255)
+        i += 1
+    return out
+
+
+def _ftype(kind: str) -> int:
+    if kind == "file":
+        return 1
+    if kind == "dir":
+        return 2
+    if kind == "chr":
+        return 3
+    if kind == "blk":
+        return 4
+    if kind == "fifo":
+        return 5
+    if kind == "sock":
+        return 6
+    if kind == "symlink":
+        return 7
+    return 0
+
+
+def _type_bits(kind: str) -> int:
+    if kind == "file":
+        return S_IFREG
+    if kind == "dir":
+        return S_IFDIR
+    if kind == "symlink":
+        return S_IFLNK
+    if kind == "chr":
+        return S_IFCHR
+    if kind == "blk":
+        return S_IFBLK
+    if kind == "fifo":
+        return S_IFIFO
+    if kind == "sock":
+        return S_IFSOCK
+    raise ValueError("ext4: unknown entry kind '" + kind + "'")
+
+
+def _basename(path: str) -> str:
+    i: int = path.rfind("/")
+    if i < 0:
+        return path
+    return path[i + 1:len(path)]
+
+
+def _parent(path: str) -> str:
+    i: int = path.rfind("/")
+    if i < 0:
+        return "."
+    return path[0:i]
+
+
+def _time_fields(t: int) -> list[int]:
+    """[low 32 bits, extra field] of a timestamp (epoch bits in the extra field)."""
+    lo: int = t & 0xFFFFFFFF
+    s: int = lo
+    if lo >= 0x80000000:
+        s = lo - 0x100000000
+    epoch: int = ((t - s) >> 32) & 3
+    return [lo, epoch]
+
+
+# ---------------------------------------------------------------- xattrs
+
+def _xattr_split(name: str) -> list[str]:
+    """[index, suffix] of an attribute name."""
+    if name == "system.posix_acl_access":
+        return ["2", ""]
+    if name == "system.posix_acl_default":
+        return ["3", ""]
+    if name[0:5] == "user.":
+        return ["1", name[5:len(name)]]
+    if name[0:8] == "trusted.":
+        return ["4", name[8:len(name)]]
+    if name[0:9] == "security.":
+        return ["6", name[9:len(name)]]
+    if name[0:7] == "system.":
+        return ["7", name[7:len(name)]]
+    raise ValueError("ext4: unsupported xattr name '" + name + "'")
+
+
+def _xattr_hash(suffix: list[int], value: list[int]) -> int:
+    h: int = 0
+    for c in suffix:
+        h = ((h << 5) ^ (h >> 27) ^ c) & 0xFFFFFFFF
+    if len(value) > 0:
+        padded: list[int] = value[0:len(value)]
+        while len(padded) % 4 != 0:
+            padded.append(0)
+        i: int = 0
+        while i < len(padded):
+            w: int = u32le(padded, i)
+            h = ((h << 16) ^ (h >> 16) ^ w) & 0xFFFFFFFF
+            i += 4
+    return h
+
+
+def _xattr_entry(idx: int, suffix: list[int], voff: int, value: list[int], hashed: bool) -> list[int]:
+    out: list[int] = [len(suffix), idx]
+    put16(out, voff)
+    put32(out, 0)
+    put32(out, len(value))
+    if hashed:
+        put32(out, _xattr_hash(suffix, value))
+    else:
+        put32(out, 0)
+    out.extend(suffix)
+    while len(out) % 4 != 0:
+        out.append(0)
+    return out
+
+
+class _XPlan:
+    """Where the attributes of one inode go: the in-inode area bytes (empty
+    when none) and the xattr block (empty when none)."""
+    inode_area: list[int]
+    block: list[int]
+
+    def __init__(self) -> None:
+        self.inode_area = []
+        self.block = []
+
+
+def _xattr_plan(attrs: list[Xattr], inode_size: int, extra: int, bs: int, ino: int) -> _XPlan:
+    r: _XPlan = _XPlan()
+    if len(attrs) == 0:
+        return r
+    room: int = inode_size - 128 - extra - 4
+    in_names: list[list[int]] = []
+    in_idx: list[int] = []
+    in_vals: list[list[int]] = []
+    b_names: list[list[int]] = []
+    b_idx: list[int] = []
+    b_vals: list[list[int]] = []
+    used_e: int = 4
+    used_v: int = 0
+    seen: dict[str, bool] = {}
+    for a in attrs:
+        if a.name in seen:
+            raise ValueError("ext4: duplicate xattr " + a.name + " on inode " + str(ino))
+        seen[a.name] = True
+        sp: list[str] = _xattr_split(a.name)
+        suffix: list[int] = bytes_of(sp[1])
+        if len(suffix) > 255:
+            raise ValueError("ext4: xattr name too long")
+        esize: int = _align4(16 + len(suffix))
+        vsize: int = _align4(len(a.value))
+        if inode_size > 128 + extra + 8 and used_e + esize + used_v + vsize <= room:
+            used_e += esize
+            used_v += vsize
+            in_names.append(suffix)
+            in_idx.append(int(sp[0]))
+            in_vals.append(a.value)
+        else:
+            b_names.append(suffix)
+            b_idx.append(int(sp[0]))
+            b_vals.append(a.value)
+    if len(in_names) > 0:
+        area: list[int] = [0] * (room + 4)
+        put32x(area, 0, 0xEA020000)
+        pos: int = 4
+        vend: int = room
+        k: int = 0
+        while k < len(in_names):
+            vend -= _align4(len(in_vals[k]))
+            ent: list[int] = _xattr_entry(in_idx[k], in_names[k], vend, in_vals[k], False)
+            area[pos:pos + len(ent)] = ent
+            pos += len(ent)
+            area[4 + vend:4 + vend + len(in_vals[k])] = in_vals[k]
+            k += 1
+        r.inode_area = area
+    if len(b_names) > 0:
+        # entries sorted by index, name length, name
+        order: list[int] = []
+        k2: int = 0
+        while k2 < len(b_names):
+            order.append(k2)
+            k2 += 1
+        i: int = 1
+        while i < len(order):
+            j: int = i
+            while j > 0 and _x_before(b_idx, b_names, order[j], order[j - 1]):
+                tmp: int = order[j]
+                order[j] = order[j - 1]
+                order[j - 1] = tmp
+                j -= 1
+            i += 1
+        blk: list[int] = [0] * bs
+        put32x(blk, 0, 0xEA020000)
+        put32x(blk, 4, 1)
+        put32x(blk, 8, 1)
+        pos2: int = 32
+        vend2: int = bs
+        bh: int = 0
+        zero_hash: bool = False
+        for o in order:
+            vend2 -= _align4(len(b_vals[o]))
+            if vend2 < pos2 + _align4(16 + len(b_names[o])) + 4:
+                raise ValueError("ext4: xattrs of inode " + str(ino) + " do not fit in one block")
+            ent2: list[int] = _xattr_entry(b_idx[o], b_names[o], vend2, b_vals[o], True)
+            blk[pos2:pos2 + len(ent2)] = ent2
+            pos2 += len(ent2)
+            blk[vend2:vend2 + len(b_vals[o])] = b_vals[o]
+            eh: int = _xattr_hash(b_names[o], b_vals[o])
+            if eh == 0:
+                zero_hash = True
+            bh = ((bh << 16) ^ (bh >> 16) ^ eh) & 0xFFFFFFFF
+        if zero_hash:
+            bh = 0
+        put32x(blk, 12, bh)
+        r.block = blk
+    return r
+
+
+def _x_before(idx: list[int], names: list[list[int]], a: int, b: int) -> bool:
+    if idx[a] != idx[b]:
+        return idx[a] < idx[b]
+    if len(names[a]) != len(names[b]):
+        return len(names[a]) < len(names[b])
+    i: int = 0
+    while i < len(names[a]):
+        if names[a][i] != names[b][i]:
+            return names[a][i] < names[b][i]
+        i += 1
+    return False
+
+
+def put32x(buf: list[int], off: int, v: int) -> None:
+    buf[off] = v & 255
+    buf[off + 1] = (v >> 8) & 255
+    buf[off + 2] = (v >> 16) & 255
+    buf[off + 3] = (v >> 24) & 255
+
+
+def put16x(buf: list[int], off: int, v: int) -> None:
+    buf[off] = v & 255
+    buf[off + 1] = (v >> 8) & 255
+
+
+# ---------------------------------------------------------------- directories
+
+def _encode_dir(bs: int, names: list[str], inos: list[int], kinds: list[str]) -> list[int]:
+    """Directory blocks for the entries (the first two must be `.` and `..`)."""
+    out: list[int] = []
+    cur: list[int] = []
+    last_at: int = -1
+    i: int = 0
+    while i < len(names):
+        nm: list[int] = bytes_of(names[i])
+        if len(nm) == 0 or len(nm) > 255:
+            raise ValueError("ext4: bad entry name length: " + names[i])
+        rec: int = _align4(8 + len(nm))
+        if len(cur) + rec > bs:
+            put16x(cur, last_at + 4, bs - last_at)
+            cur.extend([0] * (bs - len(cur)))
+            out.extend(cur)
+            cur = []
+            last_at = -1
+        last_at = len(cur)
+        e: list[int] = [0] * rec
+        put32x(e, 0, inos[i])
+        put16x(e, 4, rec)
+        e[6] = len(nm)
+        e[7] = _ftype(kinds[i])
+        e[8:8 + len(nm)] = nm
+        cur.extend(e)
+        i += 1
+    put16x(cur, last_at + 4, bs - last_at)
+    cur.extend([0] * (bs - len(cur)))
+    out.extend(cur)
+    return out
+
+
+# ---------------------------------------------------------------- planning
+
+def _valid_path(path: str) -> bool:
+    if len(path) == 0:
+        return False
+    if path == ".":
+        return True
+    if path[0] == "/" or path[len(path) - 1] == "/":
+        return False
+    for part in path.split("/"):
+        if part == "" or part == "." or part == "..":
+            return False
+        for ch in part:
+            if ord(ch) < 32 or ch == "\\":
+                return False
+    return True
+
+
+def _default_dir(path: str, mtime: int) -> Ext4Entry:
+    e: Ext4Entry = Ext4Entry()
+    e.path = path
+    e.kind = "dir"
+    e.mode = 493
+    e.mtime = mtime
+    e.atime = mtime
+    e.ctime = mtime
+    return e
+
+
+def _geometry(p: Ext4Plan, need_inodes: int, data_blocks: int, min_blocks: int) -> None:
+    bs: int = p.bs
+    p.bpg = bs * 8
+    fdb: int = 0
+    if bs == 1024:
+        fdb = 1
+    p.first_data_block = fdb
+    ipb: int = bs // p.inode_size
+    g: int = 1
+    while g <= 65000:
+        ipg: int = (need_inodes + g - 1) // g
+        ipg = ((ipg + ipb - 1) // ipb) * ipb
+        if ipg < ipb:
+            ipg = ipb
+        if ipg > p.bpg:
+            g += 1
+            continue
+        itb: int = ipg * p.inode_size // bs
+        gdt: int = (g * 32 + bs - 1) // bs
+        meta: int = 0
+        meta_last: int = 0
+        k: int = 0
+        while k < g:
+            mk: int = 2 + itb
+            if _super_group(k):
+                mk += 1 + gdt
+            meta += mk
+            meta_last = mk
+            k += 1
+        bc: int = fdb + meta + data_blocks
+        if bc < min_blocks:
+            bc = min_blocks
+        gc: int = (bc - fdb + p.bpg - 1) // p.bpg
+        if gc > g:
+            g += 1
+            continue
+        last_start: int = fdb + (g - 1) * p.bpg
+        if bc < last_start + meta_last + 1:
+            bc = last_start + meta_last + 1
+        p.group_count = g
+        p.ipg = ipg
+        p.blocks_count = bc
+        p.inodes_count = ipg * g
+        return
+    raise ValueError("ext4: the image would need too many block groups")
+
+
+def _alloc(p: Ext4Plan, n: int) -> list[int]:
+    """Take `n` blocks in order; returns [start, length, ...] runs."""
+    runs: list[int] = []
+    while n > 0:
+        if p.next_block >= p.group_limit:
+            p.cur_group += 1
+            if p.cur_group >= p.group_count:
+                raise ValueError("ext4: out of space while laying out the image")
+            p.next_block = p.data_start[p.cur_group]
+            p.group_limit = p.group_end[p.cur_group]
+            continue
+        take: int = p.group_limit - p.next_block
+        if take > n:
+            take = n
+        k: int = len(runs)
+        if k >= 2 and runs[k - 2] + runs[k - 1] == p.next_block:
+            runs[k - 1] = runs[k - 1] + take
+        else:
+            runs.append(p.next_block)
+            runs.append(take)
+        p.next_block += take
+        n -= take
+    return runs
+
+
+def _extent_area(p: Ext4Plan, runs: list[int]) -> list[int]:
+    """The 60-byte i_block area of an extent-mapped inode; adds leaf blocks
+    (allocated from the data area) when more than four extents are needed."""
+    ex: list[int] = []
+    lb: int = 0
+    i: int = 0
+    while i < len(runs):
+        pb: int = runs[i]
+        left: int = runs[i + 1]
+        while left > 0:
+            ln: int = left
+            if ln > EXTENT_MAX:
+                ln = EXTENT_MAX
+            ex.append(lb)
+            ex.append(ln)
+            ex.append(pb)
+            lb += ln
+            pb += ln
+            left -= ln
+        i += 2
+    area: list[int] = [0] * 60
+    area[0] = 0x0A
+    area[1] = 0xF3
+    if len(ex) // 3 <= 4:
+        put16x(area, 2, len(ex) // 3)
+        put16x(area, 4, 4)
+        _put_leaf_entries(area, 12, ex, 0, len(ex) // 3)
+        return area
+    per: int = (p.bs - 12) // 12
+    leaves: int = (len(ex) // 3 + per - 1) // per
+    if leaves > 4:
+        raise ValueError("ext4: file is too fragmented for a one-level extent tree")
+    put16x(area, 2, leaves)
+    put16x(area, 4, 4)
+    put16x(area, 6, 1)
+    k: int = 0
+    while k < leaves:
+        first: int = k * per
+        cnt: int = len(ex) // 3 - first
+        if cnt > per:
+            cnt = per
+        lr: list[int] = _alloc(p, 1)
+        leaf_blk: int = lr[0]
+        node: list[int] = [0] * 12
+        node[0] = 0x0A
+        node[1] = 0xF3
+        put16x(node, 2, cnt)
+        put16x(node, 4, per)
+        node.extend([0] * (cnt * 12))
+        _put_leaf_entries(node, 12, ex, first, cnt)
+        _mput(p, leaf_blk * p.bs, node)
+        # index entry: first logical block, leaf block (low 32 bits, high 16)
+        o: int = 12 + k * 12
+        put32x(area, o, ex[first * 3])
+        put32x(area, o + 4, leaf_blk & 0xFFFFFFFF)
+        put16x(area, o + 8, (leaf_blk >> 32) & 0xFFFF)
+        k += 1
+    return area
+
+
+def _put_leaf_entries(buf: list[int], off: int, ex: list[int], first: int, cnt: int) -> None:
+    k: int = 0
+    while k < cnt:
+        o: int = off + k * 12
+        put32x(buf, o, ex[(first + k) * 3])
+        put16x(buf, o + 4, ex[(first + k) * 3 + 1])
+        pb: int = ex[(first + k) * 3 + 2]
+        put16x(buf, o + 6, (pb >> 32) & 0xFFFF)
+        put32x(buf, o + 8, pb & 0xFFFFFFFF)
+        k += 1
+
+
+def _leaf_count(runs: list[int]) -> int:
+    n: int = 0
+    i: int = 0
+    while i < len(runs):
+        n += (runs[i + 1] + EXTENT_MAX - 1) // EXTENT_MAX
+        i += 2
+    return n
+
+
+def ext4_plan(entries: list[Ext4Entry], params: Ext4Params) -> Ext4Plan:
+    """Lay out the filesystem for `entries`. Raises ValueError for a bad tree
+    (duplicate or unsafe paths, a non-directory parent, a dangling hard link,
+    unsupported xattr names, too many extents) or an impossible size."""
+    bs: int = params.block_size
+    if bs != 1024 and bs != 2048 and bs != 4096:
+        raise ValueError("ext4: block size must be 1024, 2048 or 4096")
+    isz: int = params.inode_size
+    if isz != 128 and isz != 256 and isz != 512 and isz != 1024:
+        raise ValueError("ext4: inode size must be 128, 256, 512 or 1024")
+    extra: int = 0
+    if isz > 128:
+        extra = 32
+    p: Ext4Plan = Ext4Plan()
+    p.bs = bs
+    p.inode_size = isz
+    # ---- the tree
+    nodes: list[Ext4Entry] = []
+    index: dict[str, int] = {}
+    for e in entries:
+        path: str = e.path
+        if path == "":
+            path = "."
+        if not _valid_path(path):
+            raise ValueError("ext4: unsafe or invalid path '" + e.path + "'")
+        if path in index:
+            raise ValueError("ext4: duplicate path '" + path + "'")
+        e.path = path
+        index[path] = len(nodes)
+        nodes.append(e)
+    if "." not in index:
+        index["."] = len(nodes)
+        nodes.append(_default_dir(".", params.default_mtime))
+    i: int = 0
+    while i < len(nodes):
+        pp: str = nodes[i].path
+        if pp != ".":
+            par: str = _parent(pp)
+            if par not in index:
+                index[par] = len(nodes)
+                nodes.append(_default_dir(par, params.default_mtime))
+        i += 1
+    count: int = len(nodes)
+    root: int = index["."]
+    if nodes[root].kind != "dir":
+        raise ValueError("ext4: the root entry must be a directory")
+    children: list[list[int]] = []
+    i = 0
+    while i < count:
+        children.append([])
+        i += 1
+    i = 0
+    while i < count:
+        if nodes[i].path != ".":
+            pi: int = index[_parent(nodes[i].path)]
+            if nodes[pi].kind != "dir":
+                raise ValueError("ext4: parent of '" + nodes[i].path + "' is not a directory")
+            children[pi].append(i)
+        i += 1
+    i = 0
+    while i < count:
+        _sort_children(children[i], nodes)
+        i += 1
+    # ---- inode numbers (depth first, sorted)
+    inode_of: list[int] = [0] * count
+    order: list[int] = []
+    inode_of[root] = 2
+    order.append(root)
+    next_ino: int = 11
+    stack: list[int] = [root]
+    pending: list[int] = []
+    while len(stack) > 0:
+        cur: int = stack[len(stack) - 1]
+        stack = stack[0:len(stack) - 1]
+        kids: list[int] = children[cur]
+        # push in reverse so that the first child is handled first
+        walk: list[int] = []
+        for c in kids:
+            if nodes[c].link_of != "":
+                pending.append(c)
+                continue
+            inode_of[c] = next_ino
+            next_ino += 1
+            order.append(c)
+            walk.append(c)
+        k: int = len(walk) - 1
+        while k >= 0:
+            if nodes[walk[k]].kind == "dir":
+                stack.append(walk[k])
+            k -= 1
+    for c2 in pending:
+        t: str = nodes[c2].link_of
+        guard: int = 0
+        while t in index and nodes[index[t]].link_of != "" and guard < 64:
+            t = nodes[index[t]].link_of
+            guard += 1
+        if t not in index:
+            raise ValueError("ext4: hard link target '" + nodes[c2].link_of + "' of '" + nodes[c2].path + "' does not exist")
+        ti: int = index[t]
+        if nodes[ti].kind == "dir" or ti == c2:
+            raise ValueError("ext4: hard link '" + nodes[c2].path + "' points to a directory or itself")
+        inode_of[c2] = inode_of[ti]
+        nodes[c2].kind = nodes[ti].kind
+    used_inodes: int = next_ino - 1
+    # ---- links, directories, attributes, sizes
+    links: list[int] = [0] * (used_inodes + 1)
+    i = 0
+    while i < count:
+        n: Ext4Entry = nodes[i]
+        if n.kind == "dir":
+            links[inode_of[i]] = 2
+        i += 1
+    i = 0
+    while i < count:
+        if nodes[i].path != ".":
+            ip: int = index[_parent(nodes[i].path)]
+            if nodes[i].kind == "dir":
+                links[inode_of[ip]] += 1
+            else:
+                links[inode_of[i]] += 1
+        i += 1
+    dir_bytes: list[list[int]] = []
+    xplans: list[_XPlan] = []
+    need: list[int] = []
+    i = 0
+    while i < count:
+        n2: Ext4Entry = nodes[i]
+        if n2.kind != "dir" and n2.kind != "file" and n2.kind != "symlink" and n2.kind != "chr" and n2.kind != "blk" and n2.kind != "fifo" and n2.kind != "sock":
+            raise ValueError("ext4: unknown entry kind '" + n2.kind + "' for " + n2.path)
+        db: list[int] = []
+        if n2.kind == "dir":
+            names: list[str] = [".", ".."]
+            inos: list[int] = [inode_of[i], 0]
+            kinds: list[str] = ["dir", "dir"]
+            if i == root:
+                inos[1] = 2
+            else:
+                inos[1] = inode_of[index[_parent(n2.path)]]
+            for c3 in children[i]:
+                names.append(_basename(nodes[c3].path))
+                inos.append(inode_of[c3])
+                kinds.append(nodes[c3].kind)
+            db = _encode_dir(bs, names, inos, kinds)
+            wanted: int = (n2.size + bs - 1) // bs
+            while len(db) // bs < wanted and len(db) // bs < 1024:
+                eb: list[int] = [0] * bs
+                put16x(eb, 4, bs)
+                db.extend(eb)
+        dir_bytes.append(db)
+        attrs: list[Xattr] = []
+        has_sel: bool = False
+        for a in n2.xattrs:
+            attrs.append(a)
+            if a.name == "security.selinux":
+                has_sel = True
+        if n2.selabel != "" and not has_sel:
+            sa: Xattr = Xattr()
+            sa.name = "security.selinux"
+            sa.value = bytes_of(n2.selabel)
+            sa.value.append(0)
+            attrs.append(sa)
+        xplans.append(_xattr_plan(attrs, isz, extra, bs, inode_of[i]))
+        nb: int = 0
+        if n2.kind == "dir":
+            nb = len(db) // bs
+        elif n2.kind == "file":
+            if n2.link_of == "":
+                nb = (n2.size + bs - 1) // bs
+        elif n2.kind == "symlink":
+            tl: int = len(bytes_of(n2.target))
+            if tl == 0 or tl >= bs:
+                raise ValueError("ext4: bad symlink target length for " + n2.path)
+            if tl >= 60:
+                nb = 1
+        if len(xplans[i].block) > 0:
+            nb += 1
+        if n2.kind != "symlink" and nb > 0 and n2.link_of == "":
+            spans: int = nb // (bs * 8 - 512) + 2
+            if spans > 4:
+                nb += 1 + spans // 300
+        if n2.link_of != "":
+            nb = 0
+        need.append(nb)
+        i += 1
+    data_blocks: int = 0
+    for q in need:
+        data_blocks += q
+    data_blocks += params.extra_blocks + 16
+    _geometry(p, used_inodes + params.extra_inodes, data_blocks, params.min_blocks)
+    # ---- group layout
+    gdt: int = (p.group_count * 32 + bs - 1) // bs
+    itb: int = p.ipg * isz // bs
+    bb_of: list[int] = []
+    ib_of: list[int] = []
+    it_of: list[int] = []
+    g: int = 0
+    while g < p.group_count:
+        start: int = p.first_data_block + g * p.bpg
+        pos: int = start
+        if _super_group(g):
+            pos += 1 + gdt
+        bb_of.append(pos)
+        ib_of.append(pos + 1)
+        it_of.append(pos + 2)
+        p.data_start.append(pos + 2 + itb)
+        e2: int = start + p.bpg
+        if e2 > p.blocks_count:
+            e2 = p.blocks_count
+        p.group_end.append(e2)
+        g += 1
+    p.cur_group = 0
+    p.next_block = p.data_start[0]
+    p.group_limit = p.group_end[0]
+    # ---- allocation and inodes
+    dirs_in_group: list[int] = [0] * p.group_count
+    done: dict[str, bool] = {}
+    pos_i: int = 0
+    while pos_i < len(order):
+        i = order[pos_i]
+        pos_i += 1
+        n3: Ext4Entry = nodes[i]
+        ino: int = inode_of[i]
+        flags: int = 0
+        area: list[int] = [0] * 60
+        size: int = 0
+        total_blocks: int = 0
+        acl: int = 0
+        if n3.kind == "dir":
+            dirs_in_group[(ino - 1) // p.ipg] += 1
+            runs: list[int] = _alloc(p, len(dir_bytes[i]) // bs)
+            _write_runs(p, runs, dir_bytes[i])
+            total_blocks = len(dir_bytes[i]) // bs
+            area = _extent_area(p, runs)
+            flags = 0x80000
+            size = len(dir_bytes[i])
+        elif n3.kind == "file":
+            size = n3.size
+            nb2: int = (size + bs - 1) // bs
+            runs2: list[int] = _alloc(p, nb2)
+            total_blocks = nb2
+            area = _extent_area(p, runs2)
+            flags = 0x80000
+            if nb2 > 0:
+                p.file_paths.append(n3.path)
+                p.file_sizes.append(size)
+                p.file_runs.append(runs2)
+        elif n3.kind == "symlink":
+            tb: list[int] = bytes_of(n3.target)
+            size = len(tb)
+            if size < 60:
+                area[0:size] = tb
+            else:
+                runs3: list[int] = _alloc(p, 1)
+                _mput(p, runs3[0] * bs, tb)
+                total_blocks = 1
+                area = _extent_area(p, runs3)
+                flags = 0x80000
+        elif n3.kind == "chr" or n3.kind == "blk":
+            ma: int = n3.rdev_major
+            mi: int = n3.rdev_minor
+            if ma < 256 and mi < 256:
+                put32x(area, 0, (ma << 8) | mi)
+            else:
+                put32x(area, 4, (mi & 255) | (ma << 8) | ((mi & ~255) << 12))
+        if len(xplans[i].block) > 0:
+            xr: list[int] = _alloc(p, 1)
+            acl = xr[0]
+            _mput(p, acl * bs, xplans[i].block)
+            total_blocks += 1
+        total_blocks += _tree_blocks_of(area)
+        _write_inode(p, n3, ino, area, flags, size, links[ino], total_blocks, acl, xplans[i], params.default_mtime, extra)
+        i = i
+    if p.cur_group >= p.group_count:
+        raise ValueError("ext4: out of space while laying out the image")
+    # ---- bitmaps, descriptors, superblock
+    gd: list[int] = [0] * (gdt * bs)
+    free_total: int = 0
+    g = 0
+    while g < p.group_count:
+        start3: int = p.first_data_block + g * p.bpg
+        end3: int = start3 + p.bpg
+        if end3 > p.blocks_count:
+            end3 = p.blocks_count
+        used_end: int = end3
+        if g > p.cur_group:
+            used_end = p.data_start[g]
+        elif g == p.cur_group:
+            used_end = p.next_block
+        used: int = used_end - start3
+        bm: list[int] = _bitmap(bs, used, end3 - start3)
+        _mput(p, bb_of[g] * bs, bm)
+        iused: int = used_inodes - g * p.ipg
+        if iused < 0:
+            iused = 0
+        if iused > p.ipg:
+            iused = p.ipg
+        im: list[int] = _bitmap(bs, iused, p.ipg)
+        _mput(p, ib_of[g] * bs, im)
+        freeb: int = (end3 - start3) - used
+        free_total += freeb
+        o: int = g * 32
+        put32x(gd, o, bb_of[g])
+        put32x(gd, o + 4, ib_of[g])
+        put32x(gd, o + 8, it_of[g])
+        put16x(gd, o + 12, freeb)
+        put16x(gd, o + 14, p.ipg - iused)
+        put16x(gd, o + 16, dirs_in_group[g])
+        g += 1
+    p.free_blocks = free_total
+    p.free_inodes = p.inodes_count - used_inodes
+    sb: list[int] = _superblock(p, params, 0, free_total, extra)
+    g = 0
+    while g < p.group_count:
+        if _super_group(g):
+            start4: int = p.first_data_block + g * p.bpg
+            if g == 0:
+                _mput(p, 1024, sb)
+            else:
+                _mput(p, start4 * bs, _superblock(p, params, g, free_total, extra))
+            _mput(p, (start4 + 1) * bs, gd)
+        g += 1
+    p.total_bytes = p.blocks_count * bs
+    return p
+
+
+def _sort_children(kids: list[int], nodes: list[Ext4Entry]) -> None:
+    i: int = 1
+    while i < len(kids):
+        j: int = i
+        while j > 0 and _basename(nodes[kids[j]].path) < _basename(nodes[kids[j - 1]].path):
+            t: int = kids[j]
+            kids[j] = kids[j - 1]
+            kids[j - 1] = t
+            j -= 1
+        i += 1
+
+
+def _tree_blocks_of(area: list[int]) -> int:
+    """Number of leaf blocks an extent area points to (depth 1 index entries)."""
+    if area[0] == 0x0A and area[1] == 0xF3 and area[6] == 1:
+        return area[2] | (area[3] << 8)
+    return 0
+
+
+def _write_runs(p: Ext4Plan, runs: list[int], data: list[int]) -> None:
+    pos: int = 0
+    i: int = 0
+    while i < len(runs):
+        n: int = runs[i + 1] * p.bs
+        _mput(p, runs[i] * p.bs, data[pos:pos + n])
+        pos += n
+        i += 2
+
+
+def _bitmap(bs: int, used: int, valid: int) -> list[int]:
+    """A bitmap block: the first `used` bits set, the rest of the first
+    `valid` bits clear and every bit past `valid` set."""
+    bm: list[int] = [0] * bs
+    full: int = used // 8
+    k: int = 0
+    while k < full:
+        bm[k] = 255
+        k += 1
+    if used % 8 != 0:
+        bm[full] = (1 << (used % 8)) - 1
+    # padding
+    pad: int = valid
+    while pad % 8 != 0 and pad < bs * 8:
+        bm[pad // 8] = bm[pad // 8] | (1 << (pad % 8))
+        pad += 1
+    k = pad // 8
+    while k < bs:
+        bm[k] = 255
+        k += 1
+    return bm
+
+
+def _write_inode(p: Ext4Plan, n: Ext4Entry, ino: int, area: list[int], flags: int, size: int, links: int, total_blocks: int, acl: int, xp: _XPlan, default_mtime: int, extra: int) -> None:
+    isz: int = p.inode_size
+    b: list[int] = [0] * isz
+    mode: int = _type_bits(n.kind) | (n.mode & 0xFFF)
+    put16x(b, 0, mode)
+    put16x(b, 2, n.uid & 0xFFFF)
+    put32x(b, 4, size & 0xFFFFFFFF)
+    at: list[int] = _time_fields(n.atime)
+    ct: list[int] = _time_fields(n.ctime)
+    mt: list[int] = _time_fields(n.mtime)
+    put32x(b, 8, at[0])
+    put32x(b, 12, ct[0])
+    put32x(b, 16, mt[0])
+    put16x(b, 0x18, n.gid & 0xFFFF)
+    if links > 65000 and n.kind == "dir":
+        links = 1
+    put16x(b, 0x1A, links)
+    put32x(b, 0x1C, total_blocks * (p.bs // 512))
+    put32x(b, 0x20, flags)
+    b[0x28:0x28 + 60] = area
+    put32x(b, 0x68, acl & 0xFFFFFFFF)
+    if n.kind == "file":
+        put32x(b, 0x6C, (size >> 32) & 0xFFFFFFFF)
+    put16x(b, 0x76, (acl >> 32) & 0xFFFF)
+    put16x(b, 0x78, (n.uid >> 16) & 0xFFFF)
+    put16x(b, 0x7A, (n.gid >> 16) & 0xFFFF)
+    if isz > 128:
+        put16x(b, 0x80, extra)
+        put32x(b, 0x84, ct[1])
+        put32x(b, 0x88, mt[1])
+        put32x(b, 0x8C, at[1])
+        put32x(b, 0x90, mt[0])
+        put32x(b, 0x94, mt[1])
+        if len(xp.inode_area) > 0:
+            b[128 + extra:128 + extra + len(xp.inode_area)] = xp.inode_area
+    g: int = (ino - 1) // p.ipg
+    idx: int = (ino - 1) % p.ipg
+    # the inode table of group g starts right after the two bitmaps
+    gdt: int = (p.group_count * 32 + p.bs - 1) // p.bs
+    start: int = p.first_data_block + g * p.bpg
+    tbl: int = start + 2
+    if _super_group(g):
+        tbl += 1 + gdt
+    _mput(p, tbl * p.bs + idx * isz, b)
+
+
+def _superblock(p: Ext4Plan, params: Ext4Params, group: int, free_blocks: int, extra: int) -> list[int]:
+    sb: list[int] = [0] * 1024
+    put32x(sb, 0x00, p.inodes_count)
+    put32x(sb, 0x04, p.blocks_count)
+    put32x(sb, 0x0C, free_blocks)
+    put32x(sb, 0x10, p.free_inodes)
+    put32x(sb, 0x14, p.first_data_block)
+    lbs: int = 0
+    while (1024 << lbs) < p.bs:
+        lbs += 1
+    put32x(sb, 0x18, lbs)
+    put32x(sb, 0x1C, lbs)
+    put32x(sb, 0x20, p.bpg)
+    put32x(sb, 0x24, p.bpg)
+    put32x(sb, 0x28, p.ipg)
+    put32x(sb, 0x2C, 0)
+    put32x(sb, 0x30, params.mkfs_time)
+    put16x(sb, 0x34, 0)
+    put16x(sb, 0x36, 0xFFFF)
+    put16x(sb, 0x38, EXT4_MAGIC)
+    put16x(sb, 0x3A, 1)
+    put16x(sb, 0x3C, 1)
+    put32x(sb, 0x40, params.mkfs_time)
+    put32x(sb, 0x4C, 1)
+    put32x(sb, 0x54, 11)
+    put16x(sb, 0x58, p.inode_size)
+    put16x(sb, 0x5A, group)
+    put32x(sb, 0x5C, 0x8)
+    put32x(sb, 0x60, 0x2 | 0x40)
+    put32x(sb, 0x64, 0x1 | 0x2 | 0x8 | 0x20 | 0x40)
+    u: list[int] = params.uuid
+    if len(u) != 16:
+        u = _derive_uuid(params.label, p.blocks_count, p.inodes_count)
+    sb[0x68:0x78] = u
+    lab: list[int] = bytes_of(params.label)
+    if len(lab) > 16:
+        lab = lab[0:16]
+    sb[0x78:0x78 + len(lab)] = lab
+    sb[0xEC:0xFC] = _derive_uuid("seed" + params.label, p.inodes_count, p.blocks_count)
+    sb[0xFC] = 1
+    put32x(sb, 0x100, 0xC)
+    put32x(sb, 0x108, params.mkfs_time)
+    if p.inode_size > 128:
+        put16x(sb, 0x15C, extra)
+        put16x(sb, 0x15E, extra)
+    put32x(sb, 0x160, 1)
+    return sb
+
+
+def _derive_uuid(label: str, a: int, b: int) -> list[int]:
+    """A reproducible 16-byte id from the label and sizes (version 4 layout)."""
+    h: int = 2166136261
+    out: list[int] = []
+    seed: list[int] = bytes_of(label)
+    seed.extend(_le(a, 4))
+    seed.extend(_le(b, 4))
+    k: int = 0
+    while k < 16:
+        for c in seed:
+            h = ((h ^ c) * 16777619) & 0xFFFFFFFF
+        h = ((h ^ (k + 1)) * 16777619) & 0xFFFFFFFF
+        out.append((h >> 8) & 255)
+        k += 1
+    out[6] = (out[6] & 15) | 64
+    out[8] = (out[8] & 63) | 128
+    return out
+
+
+# ---------------------------------------------------------------- output
+
+def ext4_regions(p: Ext4Plan) -> list[int]:
+    """Byte ranges of the image that hold data, ascending and merged, as a flat
+    list [start, length, start, length, ...]. Everything else reads as zeros,
+    so a sparse writer needs only these (metadata blocks that are all zero are
+    left out)."""
+    starts: list[int] = []
+    lens: dict[int, int] = {}
+    i: int = 0
+    while i < len(p.meta_blocks):
+        blk: int = p.meta_blocks[i]
+        if not _all_zero(p.meta_data[i]):
+            starts.append(blk)
+            lens[blk] = 1
+        i += 1
+    f: int = 0
+    while f < len(p.file_runs):
+        runs: list[int] = p.file_runs[f]
+        r: int = 0
+        while r < len(runs):
+            starts.append(runs[r])
+            lens[runs[r]] = runs[r + 1]
+            r += 2
+        f += 1
+    starts.sort()
+    out: list[int] = []
+    k: int = 0
+    while k < len(starts):
+        s: int = starts[k]
+        e: int = s + lens[s]
+        while k + 1 < len(starts) and starts[k + 1] <= e:
+            k += 1
+            e2: int = starts[k] + lens[starts[k]]
+            if e2 > e:
+                e = e2
+        out.append(s * p.bs)
+        out.append((e - s) * p.bs)
+        k += 1
+    return out
+
+
+def _all_zero(b: list[int]) -> bool:
+    for x in b:
+        if x != 0:
+            return False
+    return True
+
+
+def ext4_write_image(p: Ext4Plan, data: DataSource, sink: ImageSink) -> None:
+    """Send the image to `sink`: metadata blocks first, then every file read
+    from `data`. Only data regions are written; `sink.finish(total)` is called
+    last with the image size. Raises ValueError when a file is shorter than planned."""
+    i: int = 0
+    while i < len(p.meta_blocks):
+        if not _all_zero(p.meta_data[i]):
+            sink.write(p.meta_blocks[i] * p.bs, p.meta_data[i])
+        i += 1
+    f: int = 0
+    while f < len(p.file_paths):
+        path: str = p.file_paths[f]
+        size: int = p.file_sizes[f]
+        runs: list[int] = p.file_runs[f]
+        pos: int = 0
+        r: int = 0
+        while r < len(runs):
+            at: int = runs[r] * p.bs
+            span: int = runs[r + 1] * p.bs
+            done: int = 0
+            while done < span and pos < size:
+                want: int = span - done
+                if want > PIECE:
+                    want = PIECE
+                if want > size - pos:
+                    want = size - pos
+                chunk: list[int] = data.read(path, pos, want)
+                if len(chunk) != want:
+                    raise ValueError("ext4: file '" + path + "' is shorter than its size")
+                sink.write(at + done, chunk)
+                done += want
+                pos += want
+            r += 2
+        f += 1
+    sink.finish(p.total_bytes)
+
+
+def ext4_build(entries: list[Ext4Entry], data: DataSource, params: Ext4Params) -> list[int]:
+    """Plan and build a whole image in memory (small images and tests)."""
+    plan: Ext4Plan = ext4_plan(entries, params)
+    sink: MemSink = MemSink()
+    ext4_write_image(plan, data, sink)
+    return sink.data

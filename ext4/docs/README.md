@@ -6,6 +6,7 @@ Read and extract ext4 filesystem images (Android partitions). Data are `list[int
 
 - [Quick start](quick-start.md)
 - [Manifest format](manifest.md)
+- [Writing images](writer.md)
 
 ## API (`import ext4`)
 
@@ -31,3 +32,21 @@ Read and extract ext4 filesystem images (Android partitions). Data are `list[int
 | `ext4_file_open(path, base=0) -> Ext4Fs` | open an image file (or a partition at byte `base`) by range reads |
 | `ext4_file_list(path)` / `ext4_file_read(path, inner)` | list / read |
 | `ext4_file_extract(path, dir)` / `ext4_extract(v, dir)` | extract to `dir\rootfs` plus `dir\ext4.txt` |
+
+## API (`import ext4.check`)
+
+| Function | What it does |
+| --- | --- |
+| `ext4_check(v, limit=40) -> list[str]` | read-only consistency check (bitmaps, free counts, link counts, shared blocks, layout); empty means consistent |
+
+## API (`import ext4.writer`, pure)
+
+See [Writing images](writer.md): `ext4_plan`, `ext4_write_image`, `ext4_build`, `ext4_regions`, `ext4_parse_manifest`, `Ext4Params`, `DataSource`, `ImageSink`.
+
+## API (`ext4.files`, writing)
+
+| Function | What it does |
+| --- | --- |
+| `ext4_file_pack(dir, dst, min_blocks=0, extra_blocks=0, extra_inodes=0) -> Ext4Plan` | build the image `dst` from `dir\rootfs` + `dir\ext4.txt` |
+| `ext4_file_plan(dir, ...)` | the plan only (to get `ext4_regions` for a sparse image) |
+| `FileSink`, `DirData` | the on-disk sink and data source used by the above |

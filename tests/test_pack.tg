@@ -1,0 +1,205 @@
+import tigrfs_windows as fs
+from ext4 import Ext4Fs, Ext4Entry, Xattr, Inode, ext4_walk, ext4_inode, ext4_lookup, ext4_read_range, inode_extents
+from ext4.check import ext4_check
+from ext4.files import ext4_file_open, ext4_file_extract, ext4_file_pack, ext4_file_plan, FileSink
+from ext4.writer import DataSource, Ext4Params, Ext4Plan, ext4_plan, ext4_write_image, ext4_regions
+import fixture
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+class GenData(DataSource):
+    """Content made up from the offset: byte i of any file is (i * 31 + 7) mod 251."""
+
+    def read(self, path: str, off: int, n: int) -> list[int]:
+        out: list[int] = []
+        i: int = 0
+        while i < n:
+            out.append(((off + i) * 31 + 7) % 251)
+            i += 1
+        return out
+
+
+def same_attrs(a: Ext4Entry, b: Ext4Entry) -> bool:
+    if a.path != b.path or a.kind != b.kind or a.mode != b.mode or a.uid != b.uid or a.gid != b.gid:
+        return False
+    if a.mtime != b.mtime or a.size != b.size or a.target != b.target or a.selabel != b.selabel:
+        return False
+    if a.rdev_major != b.rdev_major or a.rdev_minor != b.rdev_minor or a.nlink != b.nlink or a.link_of != b.link_of:
+        return False
+    if len(a.xattrs) != len(b.xattrs):
+        return False
+    i: int = 0
+    while i < len(a.xattrs):
+        j: int = 0
+        hit: bool = False
+        while j < len(b.xattrs):
+            if a.xattrs[i].name == b.xattrs[j].name and a.xattrs[i].value == b.xattrs[j].value:
+                hit = True
+            j += 1
+        if not hit:
+            return False
+        i += 1
+    return True
+
+
+def compare_fs(t: Test, x: Ext4Fs, y: Ext4Fs, tag: str) -> None:
+    ea: list[Ext4Entry] = ext4_walk(x)
+    eb: list[Ext4Entry] = ext4_walk(y)
+    t.ok(len(ea) == len(eb), tag + " entry count " + str(len(ea)) + " vs " + str(len(eb)))
+    bad: int = 0
+    idx: dict[str, int] = {}
+    j: int = 0
+    while j < len(eb):
+        idx[eb[j].path] = j
+        j += 1
+    i: int = 0
+    while i < len(ea):
+        if ea[i].path not in idx:
+            bad += 1
+            print("  missing: " + ea[i].path)
+            i += 1
+            continue
+        other: Ext4Entry = eb[idx[ea[i].path]]
+        if not same_attrs(ea[i], other):
+            bad += 1
+            if bad < 5:
+                print("  differs: " + ea[i].path + " " + str(ea[i].mode) + "/" + str(other.mode) + " " + ea[i].selabel + "/" + other.selabel + " " + str(ea[i].size) + "/" + str(other.size) + " nlink " + str(ea[i].nlink) + "/" + str(other.nlink) + " link " + ea[i].link_of + "/" + other.link_of)
+        elif ea[i].kind == "file" and ea[i].link_of == "":
+            if not same_content(x, y, ea[i].path, ea[i].size):
+                bad += 1
+                print("  content differs: " + ea[i].path)
+        i += 1
+    t.ok(bad == 0, tag + " all attributes and contents equal (" + str(bad) + " differ)")
+
+
+def same_content(x: Ext4Fs, y: Ext4Fs, path: str, size: int) -> bool:
+    ia: Inode = ext4_inode(x, ext4_lookup(x, path))
+    ib: Inode = ext4_inode(y, ext4_lookup(y, path))
+    pos: int = 0
+    while pos < size:
+        n: int = size - pos
+        if n > 262144:
+            n = 262144
+        if ext4_read_range(x, ia, pos, n) != ext4_read_range(y, ib, pos, n):
+            return False
+        pos += n
+    return True
+
+
+t: Test = Test()
+work: str = fs.make_temp_dir("", "ext4-pack-")
+
+# 1. fixture image -> folder -> image
+src: str = fs.path_join(work, "fx.img")
+fs.write_file(src, fixture.build())
+fx: Ext4Fs = ext4_file_open(src)
+ext4_file_extract(src, fs.path_join(work, "x1"))
+dst: str = fs.path_join(work, "back.img")
+plan: Ext4Plan = ext4_file_pack(fs.path_join(work, "x1"), dst)
+back: Ext4Fs = ext4_file_open(dst)
+t.ok(back.label == "testfs" and back.block_size == 1024 and back.uuid == fx.uuid, "settings are kept")
+probs: list[str] = ext4_check(back)
+for pr in probs:
+    print("  check: " + pr)
+t.ok(len(probs) == 0, "fixture repack is consistent")
+compare_fs(t, fx, back, "fixture")
+t.ok(fs.file_size(dst) == plan.total_bytes, "image has its full size")
+# editing the folder changes the image: a new file, a changed one
+fs.write_file(fs.path_join(work, "x1\\rootfs\\new.txt"), fixture.text("added"))
+fs.write_file(fs.path_join(work, "x1\\rootfs\\hello.txt"), fixture.text("changed text, longer\n"))
+dst2: str = fs.path_join(work, "edit.img")
+ext4_file_pack(fs.path_join(work, "x1"), dst2)
+ed: Ext4Fs = ext4_file_open(dst2)
+t.ok(len(ext4_check(ed)) == 0, "edited repack is consistent")
+t.ok(ext4_read_range(ed, ext4_inode(ed, ext4_lookup(ed, "new.txt")), 0, 100) == fixture.text("added"), "added file")
+t.ok(ext4_read_range(ed, ext4_inode(ed, ext4_lookup(ed, "hello.txt")), 0, 100) == fixture.text("changed text, longer\n"), "changed file")
+missing: bool = False
+fs.remove_file(fs.path_join(work, "x1\\rootfs\\big"))
+try:
+    ext4_file_pack(fs.path_join(work, "x1"), fs.path_join(work, "never.img"))
+except ValueError:
+    missing = True
+t.ok(missing, "a file listed in the manifest and gone is an error")
+
+# 2. several groups and a depth-1 extent tree: 1 KiB blocks, 8 MiB per group
+entries: list[Ext4Entry] = []
+r: Ext4Entry = Ext4Entry()
+r.path = "."
+r.kind = "dir"
+r.mode = 493
+entries.append(r)
+f1: Ext4Entry = Ext4Entry()
+f1.path = "huge.bin"
+f1.kind = "file"
+f1.mode = 420
+f1.size = 45 * 1048576 + 123
+entries.append(f1)
+f2: Ext4Entry = Ext4Entry()
+f2.path = "small.bin"
+f2.kind = "file"
+f2.mode = 420
+f2.size = 5000
+entries.append(f2)
+p: Ext4Params = Ext4Params()
+p.block_size = 1024
+p.label = "multi"
+mp: Ext4Plan = ext4_plan(entries, p)
+t.ok(mp.group_count >= 6, "several groups: " + str(mp.group_count))
+big: str = fs.path_join(work, "multi.img")
+ext4_write_image(mp, GenData(), FileSink(big))
+mv: Ext4Fs = ext4_file_open(big)
+mprobs: list[str] = ext4_check(mv)
+for pr2 in mprobs:
+    print("  check: " + pr2)
+t.ok(len(mprobs) == 0, "multi-group image is consistent")
+hi: Inode = ext4_inode(mv, ext4_lookup(mv, "huge.bin"))
+t.ok(hi.size == 45 * 1048576 + 123, "huge size")
+t.ok(len(inode_extents(mv, hi)) // 4 >= 5, "more than four extents (" + str(len(inode_extents(mv, hi)) // 4) + ")")
+t.ok(hi.block[6] == 1, "extent tree of depth 1")
+ok_all: bool = True
+pos: int = 0
+while pos < hi.size:
+    n: int = hi.size - pos
+    if n > 1048576:
+        n = 1048576
+    if ext4_read_range(mv, hi, pos, n) != GenData().read("x", pos, n):
+        ok_all = False
+    pos += n
+t.ok(ok_all, "huge file content")
+reg: list[int] = ext4_regions(mp)
+t.ok(len(reg) >= 2, "regions of the multi-group image")
+
+# 3. a real image: extract, repack, compare
+real: str = "E:\\github\\AOSP_16_R2\\temp\\g990e_super\\partitions\\odm.img"
+if fs.is_file(real):
+    rv: Ext4Fs = ext4_file_open(real)
+    ext4_file_extract(real, fs.path_join(work, "xr"))
+    rb: str = fs.path_join(work, "real_back.img")
+    rp: Ext4Plan = ext4_file_pack(fs.path_join(work, "xr"), rb, rv.blocks_count)
+    rbv: Ext4Fs = ext4_file_open(rb)
+    rprobs: list[str] = ext4_check(rbv)
+    for pr3 in rprobs:
+        print("  check: " + pr3)
+    t.ok(len(rprobs) == 0, "real odm repack is consistent")
+    t.ok(rbv.blocks_count == rv.blocks_count and rbv.block_size == 4096 and rbv.label == "odm", "real odm geometry")
+    compare_fs(t, rv, rbv, "odm")
+
+fs.remove_all(work)
+print("passed " + str(t.passed) + " failed " + str(t.failed))
+if t.failed > 0:
+    raise ValueError("tests failed")

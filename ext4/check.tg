@@ -1,0 +1,197 @@
+"""A read-only consistency check of an opened ext4 image (a small fsck).
+
+It cross-checks what the structures claim against what is reachable: block
+and inode bitmaps against the blocks and inodes the inodes really use,
+per-group and total free counts, directory link counts, blocks used twice,
+and the metadata layout of every group. Journal and checksums are ignored.
+Pure Tigr, no file access.
+"""
+
+from ext4 import Ext4Fs, Inode, DirEntry, ext4_inode, ext4_read_dir, inode_extents, inode_tree_blocks, read_block
+from ext4 import group_has_super, group_desc_field, group_desc_count, u16le, u32le
+from ext4 import S_IFMT, S_IFDIR, S_IFLNK, FL_INLINE_DATA, INCOMPAT_META_BG, INCOMPAT_64BIT
+
+RO_SHARED_BLOCKS: int = 0x4000
+ROOT: int = 2
+
+
+class _Marks:
+    """Which blocks are claimed, and by whom many times."""
+    used: list[int]
+    problems: list[str]
+    limit: int
+    dup: int
+
+    def __init__(self, n: int, limit: int) -> None:
+        self.used = [0] * n
+        self.problems = []
+        self.limit = limit
+        self.dup = 0
+
+    def add(self, msg: str) -> None:
+        if len(self.problems) < self.limit:
+            self.problems.append(msg)
+
+
+def _mark(m: _Marks, v: Ext4Fs, blk: int, n: int, what: str) -> None:
+    i: int = 0
+    while i < n:
+        b: int = blk + i
+        if b < 0 or b >= v.blocks_count:
+            m.add(what + ": block " + str(b) + " is outside the image")
+            return
+        if m.used[b] < 250:
+            m.used[b] += 1
+        if m.used[b] == 2:
+            m.dup += 1
+        i += 1
+
+
+def _bit(bm: list[int], i: int) -> bool:
+    return ((bm[i >> 3] >> (i & 7)) & 1) == 1
+
+
+def ext4_check(v: Ext4Fs, limit: int = 40) -> list[str]:
+    """Check the filesystem; returns problem descriptions (empty when consistent).
+    At most `limit` are returned. Raises ValueError only for unreadable metadata."""
+    m: _Marks = _Marks(v.blocks_count, limit)
+    bs: int = v.block_size
+    if (v.incompat & INCOMPAT_META_BG) != 0:
+        m.add("meta_bg layout is not checked")
+    gdt_blocks: int = (v.group_count * v.desc_size + bs - 1) // bs
+    itable_blocks: int = (v.inodes_per_group * v.inode_size + bs - 1) // bs
+    g: int = 0
+    while g < v.group_count:
+        start: int = v.first_data_block + g * v.blocks_per_group
+        if group_has_super(v, g):
+            _mark(m, v, start, 1 + gdt_blocks + v.reserved_gdt, "group " + str(g) + " superblock/descriptors")
+        _mark(m, v, group_desc_field(v, g, 0, 0x20), 1, "group " + str(g) + " block bitmap")
+        _mark(m, v, group_desc_field(v, g, 4, 0x24), 1, "group " + str(g) + " inode bitmap")
+        _mark(m, v, v.inode_tables[g], itable_blocks, "group " + str(g) + " inode table")
+        g += 1
+    # inodes
+    refs: list[int] = [0] * (v.inodes_count + 1)
+    isdir: list[int] = [0] * (v.inodes_count + 1)
+    seen_acl: dict[str, bool] = {}
+    used_inodes: int = 0
+    dirs_in_group: list[int] = [0] * v.group_count
+    used_in_group: list[int] = [0] * v.group_count
+    g = 0
+    while g < v.group_count:
+        ibm: list[int] = read_block(v, group_desc_field(v, g, 4, 0x24))
+        idx: int = 0
+        while idx < v.inodes_per_group:
+            ino: int = g * v.inodes_per_group + idx + 1
+            if ino > v.inodes_count:
+                break
+            set_: bool = _bit(ibm, idx)
+            reserved: bool = ino < v.first_ino and ino != ROOT
+            if set_:
+                used_in_group[g] += 1
+            if set_ and not reserved:
+                n: Inode = ext4_inode(v, ino)
+                if n.mode == 0:
+                    m.add("inode " + str(ino) + " is marked used but empty")
+                else:
+                    used_inodes += 1
+                    _check_inode(m, v, n, refs, isdir, seen_acl)
+                    if (n.mode & S_IFMT) == S_IFDIR:
+                        dirs_in_group[g] += 1
+            elif not set_ and ino == ROOT:
+                m.add("root inode is not marked used")
+            elif not set_ and not reserved:
+                n2: Inode = ext4_inode(v, ino)
+                if n2.mode != 0 and n2.links != 0:
+                    m.add("inode " + str(ino) + " is in use but free in the bitmap")
+            idx += 1
+        g += 1
+    # directories and link counts
+    ino2: int = 1
+    while ino2 <= v.inodes_count:
+        if isdir[ino2] == 1:
+            dn: Inode = ext4_inode(v, ino2)
+            try:
+                ents: list[DirEntry] = ext4_read_dir(v, dn)
+                for de in ents:
+                    if de.ino >= 1 and de.ino <= v.inodes_count:
+                        refs[de.ino] += 1
+                    else:
+                        m.add("directory " + str(ino2) + " names inode " + str(de.ino) + " out of range")
+            except ValueError as err:
+                m.add("directory " + str(ino2) + ": " + str(err))
+        ino2 += 1
+    ino2 = v.first_ino
+    while ino2 <= v.inodes_count:
+        n3: Inode = ext4_inode(v, ino2)
+        if n3.mode != 0 and n3.links != 0:
+            if refs[ino2] != n3.links and not (isdir[ino2] == 1 and n3.links == 1):
+                m.add("inode " + str(ino2) + " has link count " + str(n3.links) + " but " + str(refs[ino2]) + " directory references")
+        ino2 += 1
+    # bitmaps and counts
+    free_total: int = 0
+    free_inodes_total: int = 0
+    g = 0
+    while g < v.group_count:
+        start2: int = v.first_data_block + g * v.blocks_per_group
+        end2: int = start2 + v.blocks_per_group
+        if end2 > v.blocks_count:
+            end2 = v.blocks_count
+        bbm: list[int] = read_block(v, group_desc_field(v, g, 0, 0x20))
+        free: int = 0
+        bad_set: int = 0
+        bad_clear: int = 0
+        b: int = start2
+        while b < end2:
+            bit: bool = _bit(bbm, b - start2)
+            if bit and m.used[b] == 0:
+                bad_set += 1
+            elif not bit and m.used[b] > 0:
+                bad_clear += 1
+            if not bit:
+                free += 1
+            b += 1
+        if bad_clear > 0:
+            m.add("group " + str(g) + ": " + str(bad_clear) + " blocks are in use but free in the bitmap")
+        if bad_set > 0:
+            m.add("group " + str(g) + ": " + str(bad_set) + " blocks are marked used but nothing uses them")
+        if free != group_desc_count(v, g, 0x0C, 0x2C):
+            m.add("group " + str(g) + ": free blocks " + str(group_desc_count(v, g, 0x0C, 0x2C)) + " but the bitmap has " + str(free))
+        nfree_i: int = v.inodes_per_group - used_in_group[g]
+        if g == v.group_count - 1:
+            nfree_i = v.inodes_count - g * v.inodes_per_group - used_in_group[g]
+        if nfree_i != group_desc_count(v, g, 0x0E, 0x2E):
+            m.add("group " + str(g) + ": free inodes " + str(group_desc_count(v, g, 0x0E, 0x2E)) + " but the bitmap has " + str(nfree_i))
+        if dirs_in_group[g] != group_desc_count(v, g, 0x10, 0x30):
+            m.add("group " + str(g) + ": directory count " + str(group_desc_count(v, g, 0x10, 0x30)) + " but there are " + str(dirs_in_group[g]))
+        free_total += free
+        free_inodes_total += nfree_i
+        g += 1
+    if free_total != v.free_blocks:
+        m.add("superblock free blocks " + str(v.free_blocks) + " but groups have " + str(free_total))
+    if free_inodes_total != v.free_inodes:
+        m.add("superblock free inodes " + str(v.free_inodes) + " but groups have " + str(free_inodes_total))
+    if m.dup > 0 and (v.ro_compat & RO_SHARED_BLOCKS) == 0:
+        m.add(str(m.dup) + " blocks are used more than once")
+    return m.problems
+
+
+def _check_inode(m: _Marks, v: Ext4Fs, n: Inode, refs: list[int], isdir: list[int], seen_acl: dict[str, bool]) -> None:
+    what: str = "inode " + str(n.ino)
+    if (n.mode & S_IFMT) == S_IFDIR:
+        isdir[n.ino] = 1
+    kind: int = n.mode & S_IFMT
+    has_map: bool = kind == S_IFDIR or kind == 0x8000 or (kind == S_IFLNK and n.blocks != 0 and n.size >= 60)
+    if (n.flags & FL_INLINE_DATA) == 0 and has_map:
+        try:
+            ex: list[int] = inode_extents(v, n)
+            i: int = 0
+            while i < len(ex):
+                _mark(m, v, ex[i + 3], ex[i + 1], what)
+                i += 4
+            for tb in inode_tree_blocks(v, n):
+                _mark(m, v, tb, 1, what + " mapping")
+        except ValueError as err:
+            m.add(what + ": " + str(err))
+    if n.file_acl != 0 and str(n.file_acl) not in seen_acl:
+        seen_acl[str(n.file_acl)] = True
+        _mark(m, v, n.file_acl, 1, what + " xattr block")

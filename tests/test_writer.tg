@@ -1,0 +1,302 @@
+from ext4 import u32le, Ext4Fs, Ext4Entry, Xattr, ext4_open_bytes, ext4_walk, ext4_read_path, ext4_summary, hex_of, bytes_of
+from ext4.check import ext4_check
+from ext4.writer import Ext4Params, Ext4Plan, MemData, MemSink, ext4_plan, ext4_write_image, ext4_build, ext4_regions, ext4_parse_manifest
+import fixture
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+def entry(path: str, kind: str, mode: int) -> Ext4Entry:
+    e: Ext4Entry = Ext4Entry()
+    e.path = path
+    e.kind = kind
+    e.mode = mode
+    e.uid = 0
+    e.gid = 0
+    e.mtime = 1700000000
+    e.atime = 1700000000
+    e.ctime = 1700000000
+    return e
+
+
+def xa(name: str, value: list[int]) -> Xattr:
+    a: Xattr = Xattr()
+    a.name = name
+    a.value = value
+    return a
+
+
+def find(es: list[Ext4Entry], path: str) -> int:
+    i: int = 0
+    while i < len(es):
+        if es[i].path == path:
+            return i
+        i += 1
+    return -1
+
+
+def plan_fails(entries: list[Ext4Entry]) -> bool:
+    try:
+        ext4_plan(entries, Ext4Params())
+    except ValueError:
+        return True
+    return False
+
+
+def sample_entries(data: MemData) -> list[Ext4Entry]:
+    out: list[Ext4Entry] = []
+    r: Ext4Entry = entry(".", "dir", 493)
+    r.selabel = "u:object_r:system_file:s0"
+    out.append(r)
+    d: Ext4Entry = entry("system", "dir", 493)
+    d.uid = 1000
+    d.gid = 1001
+    d.selabel = "u:object_r:system_file:s0"
+    out.append(d)
+    f: Ext4Entry = entry("system/build.prop", "file", 420)
+    f.selabel = "u:object_r:system_file:s0"
+    f.mtime = 1230735600
+    txt: list[int] = fixture.text("ro.build.id=TEST\nro.product=ext4\n")
+    f.size = len(txt)
+    data.add("system/build.prop", txt)
+    out.append(f)
+    b: Ext4Entry = entry("system/bin", "dir", 493)
+    out.append(b)
+    sh: Ext4Entry = entry("system/bin/app", "file", 493)
+    big: list[int] = fixture.pattern(3, 60000)
+    sh.size = len(big)
+    sh.uid = 2000
+    sh.gid = 2000
+    data.add("system/bin/app", big)
+    sh.xattrs.append(xa("security.selinux", fixture.text("u:object_r:shell_exec:s0") + [0]))
+    sh.xattrs.append(xa("security.capability", [1, 0, 0, 2, 0, 0, 0, 32] + [0] * 12))
+    out.append(sh)
+    empty: Ext4Entry = entry("system/empty", "file", 420)
+    out.append(empty)
+    l1: Ext4Entry = entry("system/bin/sh", "symlink", 511)
+    l1.target = "app"
+    out.append(l1)
+    long_t: str = "/system/a/very/long/symlink/target/that/does/not/fit/inside/the/inode/area/of/an/ext4/file/x"
+    l2: Ext4Entry = entry("system/longlink", "symlink", 511)
+    l2.target = long_t
+    out.append(l2)
+    hl: Ext4Entry = entry("system/bin/app2", "file", 493)
+    hl.link_of = "system/bin/app"
+    hl.uid = 2000
+    hl.gid = 2000
+    hl.xattrs.append(xa("security.selinux", fixture.text("u:object_r:shell_exec:s0") + [0]))
+    hl.xattrs.append(xa("security.capability", [1, 0, 0, 2, 0, 0, 0, 32] + [0] * 12))
+    out.append(hl)
+    nd: Ext4Entry = entry("dev_null", "chr", 438)
+    nd.rdev_major = 1
+    nd.rdev_minor = 3
+    out.append(nd)
+    nd2: Ext4Entry = entry("dev_big", "blk", 432)
+    nd2.rdev_major = 259
+    nd2.rdev_minor = 300
+    out.append(nd2)
+    ff: Ext4Entry = entry("fifo", "fifo", 416)
+    out.append(ff)
+    deep: Ext4Entry = entry("a/b/c/d.txt", "file", 420)
+    dt: list[int] = fixture.text("deep")
+    deep.size = 4
+    data.add("a/b/c/d.txt", dt)
+    out.append(deep)
+    return out
+
+
+def compare(t: Test, v: Ext4Fs, src: list[Ext4Entry], data: MemData, tag: str) -> None:
+    es: list[Ext4Entry] = ext4_walk(v)
+    for s in src:
+        i: int = find(es, s.path)
+        if i < 0:
+            t.ok(False, tag + " missing " + s.path)
+            continue
+        g: Ext4Entry = es[i]
+        t.ok(g.kind == s.kind, tag + " kind " + s.path)
+        t.ok(g.mode == s.mode, tag + " mode " + s.path + " " + str(g.mode))
+        t.ok(g.uid == s.uid and g.gid == s.gid, tag + " owner " + s.path)
+        t.ok(g.mtime == s.mtime, tag + " mtime " + s.path)
+        if s.kind == "symlink":
+            t.ok(g.target == s.target, tag + " target " + s.path)
+        if s.kind == "chr" or s.kind == "blk":
+            t.ok(g.rdev_major == s.rdev_major and g.rdev_minor == s.rdev_minor, tag + " rdev " + s.path)
+        if s.kind == "file" and s.link_of == "":
+            t.ok(g.size == s.size, tag + " size " + s.path)
+            if s.size > 0:
+                t.ok(ext4_read_path(v, s.path) == data.read(s.path, 0, s.size), tag + " content " + s.path)
+        if s.selabel != "":
+            t.ok(g.selabel == s.selabel, tag + " selabel " + s.path)
+        for a in s.xattrs:
+            found: bool = False
+            for b in g.xattrs:
+                if b.name == a.name and b.value == a.value:
+                    found = True
+            t.ok(found, tag + " xattr " + a.name + " " + s.path)
+        if s.link_of != "":
+            t.ok(g.link_of == s.link_of or g.ino == es[find(es, s.link_of)].ino, tag + " hard link " + s.path)
+
+
+t: Test = Test()
+data: MemData = MemData()
+src: list[Ext4Entry] = sample_entries(data)
+p: Ext4Params = Ext4Params()
+p.label = "sysroot"
+p.mkfs_time = 1700000000
+img: list[int] = ext4_build(src, data, p)
+t.ok(len(img) % 4096 == 0 and len(img) >= 4096 * 8, "image size " + str(len(img)))
+v: Ext4Fs = ext4_open_bytes(img)
+t.ok(v.block_size == 4096 and v.inode_size == 256 and v.label == "sysroot", "superblock " + ext4_summary(v))
+t.ok(v.group_count == 1, "one group")
+probs: list[str] = ext4_check(v)
+for pr in probs:
+    print("  check: " + pr)
+t.ok(len(probs) == 0, "writer output is consistent (4k)")
+compare(t, v, src, data, "4k")
+bm: int = u32le(v.gdesc[0], 0)
+cor: list[int] = img[0:len(img)]
+cor[bm * 4096] = 0
+t.ok(len(ext4_check(ext4_open_bytes(cor))) > 0, "check notices a damaged block bitmap")
+cor2: list[int] = img[0:len(img)]
+cor2[1024 + 0x0C] = (cor2[1024 + 0x0C] + 1) & 255
+t.ok(len(ext4_check(ext4_open_bytes(cor2))) > 0, "check notices a wrong free count")
+cor3: list[int] = img[0:len(img)]
+it: int = u32le(v.gdesc[0], 8)
+cor3[it * 4096 + 11 * 256 + 0x1A] = 9
+t.ok(len(ext4_check(ext4_open_bytes(cor3))) > 0, "check notices a wrong link count")
+es0: list[Ext4Entry] = ext4_walk(v)
+t.ok(es0[find(es0, "system/bin/app")].xattrs[0].name == "security.selinux", "xattr order kept in the inode")
+t.ok(find(es0, "a/b") >= 0 and es0[find(es0, "a/b")].mode == 493, "missing parents are created")
+t.ok(find(es0, "system/bin/app2") >= 0 and es0[find(es0, "system/bin/app2")].link_of == "system/bin/app", "hard link read back")
+t.ok(es0[find(es0, "system/bin/app")].nlink == 2, "hard link count")
+
+# sparse regions: everything outside them is zero, and they are sorted and merged
+reg: list[int] = ext4_regions(ext4_plan(src, p))
+t.ok(len(reg) >= 2 and len(reg) % 2 == 0, "regions exist")
+ok_sorted: bool = True
+covered: int = 0
+k: int = 0
+while k < len(reg):
+    if k >= 2 and reg[k] <= reg[k - 2] + reg[k - 1]:
+        ok_sorted = False
+    covered += reg[k + 1]
+    k += 2
+t.ok(ok_sorted, "regions are ascending and merged")
+t.ok(covered < len(img), "regions are a minority of the image (" + str(covered) + " of " + str(len(img)) + ")")
+outside_zero: bool = True
+pos: int = 0
+k = 0
+while k <= len(reg):
+    stop: int = len(img)
+    if k < len(reg):
+        stop = reg[k]
+    j: int = pos
+    while j < stop:
+        if img[j] != 0:
+            outside_zero = False
+            break
+        j += 1
+    if k < len(reg):
+        pos = reg[k] + reg[k + 1]
+    k += 2
+t.ok(outside_zero, "bytes outside the regions are zero")
+
+# 1024-byte blocks, 128-byte inodes (no in-inode xattrs)
+p2: Ext4Params = Ext4Params()
+p2.block_size = 1024
+p2.inode_size = 128
+p2.label = "small"
+data2: MemData = MemData()
+src2: list[Ext4Entry] = sample_entries(data2)
+img2: list[int] = ext4_build(src2, data2, p2)
+v2: Ext4Fs = ext4_open_bytes(img2)
+t.ok(v2.block_size == 1024 and v2.first_data_block == 1 and v2.inode_size == 128, "1k superblock")
+pr2: list[str] = ext4_check(v2)
+for q in pr2:
+    print("  check1k: " + q)
+t.ok(len(pr2) == 0, "writer output is consistent (1k)")
+compare(t, v2, src2, data2, "1k")
+
+# a directory with many long names spans several blocks
+data3: MemData = MemData()
+src3: list[Ext4Entry] = []
+src3.append(entry(".", "dir", 493))
+n: int = 0
+while n < 150:
+    nm: str = "directory_entry_with_a_fairly_long_name_number_" + str(n)
+    fe: Ext4Entry = entry("many/" + nm, "file", 420)
+    fe.size = 10
+    data3.add("many/" + nm, fixture.pattern(n, 10))
+    src3.append(fe)
+    n += 1
+img3: list[int] = ext4_build(src3, data3, Ext4Params())
+v3: Ext4Fs = ext4_open_bytes(img3)
+t.ok(len(ext4_check(v3)) == 0, "big directory is consistent")
+es3: list[Ext4Entry] = ext4_walk(v3)
+t.ok(len(es3) == 152, "big directory entries " + str(len(es3)))
+t.ok(ext4_read_path(v3, "many/directory_entry_with_a_fairly_long_name_number_77") == fixture.pattern(77, 10), "big directory content")
+
+# free space and spare inodes
+p4: Ext4Params = Ext4Params()
+p4.extra_blocks = 100
+p4.extra_inodes = 500
+p4.min_blocks = 300
+img4: list[int] = ext4_build(src, data, p4)
+v4: Ext4Fs = ext4_open_bytes(img4)
+t.ok(v4.blocks_count >= 300 and v4.inodes_count >= 500, "extra room")
+t.ok(len(ext4_check(v4)) == 0, "extra room is consistent")
+
+# manifest round trip
+mtxt: str = "ext4 1\nblock_size=4096\ninode_size=256\nblocks=100\ninodes=32\nlabel=odm\nuuid=c8c39f2b-f7d0-51a1-bbab-6f999f871d85\n"
+mtxt += "dir\t493\t0\t0\t1230735600\t4096\t4\t0\t0\t.\t\nx\tsecurity.selinux\t753a6f\n"
+mtxt += "symlink\t511\t0\t0\t1230735600\t3\t1\t0\t0\tl\tabc\nhardlink\t420\t0\t0\t1230735600\t5\t2\t0\t0\th\tf\n"
+mm: list[Ext4Entry] = ext4_parse_manifest(mtxt).entries
+t.ok(len(mm) == 3 and mm[0].xattrs[0].name == "security.selinux" and mm[0].xattrs[0].value == [0x75, 0x3a, 0x6f], "manifest xattr")
+t.ok(mm[1].kind == "symlink" and mm[1].target == "abc" and mm[2].link_of == "f", "manifest symlink and hard link")
+t.ok(ext4_parse_manifest(mtxt).label == "odm" and len(ext4_parse_manifest(mtxt).uuid) == 16, "manifest settings")
+
+# bad trees
+bad1: list[Ext4Entry] = [entry("a", "file", 420), entry("a", "file", 420)]
+t.ok(plan_fails(bad1), "duplicate path")
+bad2: list[Ext4Entry] = [entry("../x", "file", 420)]
+t.ok(plan_fails(bad2), "unsafe path")
+bad3: list[Ext4Entry] = [entry("f", "file", 420), entry("f/g", "file", 420)]
+t.ok(plan_fails(bad3), "file used as a directory")
+hl3: Ext4Entry = entry("h", "file", 420)
+hl3.link_of = "nope"
+t.ok(plan_fails([hl3]), "dangling hard link")
+bad5: Ext4Entry = entry("x", "weird", 420)
+t.ok(plan_fails([bad5]), "unknown kind")
+bx: Ext4Entry = entry("x", "file", 420)
+bx.xattrs.append(xa("bogus.name", [1]))
+t.ok(plan_fails([bx]), "unsupported xattr namespace")
+bl: Ext4Entry = entry("l", "symlink", 511)
+t.ok(plan_fails([bl]), "empty symlink target")
+sz: Ext4Entry = entry("short", "file", 420)
+sz.size = 100
+shortd: MemData = MemData()
+shortd.add("short", [1, 2, 3])
+short_fails: bool = False
+try:
+    ext4_build([sz], shortd, Ext4Params())
+except ValueError:
+    short_fails = True
+t.ok(short_fails, "file shorter than its size")
+
+print("passed " + str(t.passed) + " failed " + str(t.failed))
+if t.failed > 0:
+    raise ValueError("tests failed")

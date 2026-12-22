@@ -1,6 +1,6 @@
 # tigr_ext4
 
-ext4 filesystem image reader and extractor in pure Tigr, for Android partitions (system, vendor, odm, product). Images are read by block range, so multi-gigabyte files are fine.
+ext4 filesystem image reader, extractor and writer in pure Tigr, for Android partitions (system, vendor, odm, product). Images are read by block range, so multi-gigabyte files are fine.
 
 See [the documentation](ext4/docs/README.md).
 
@@ -38,9 +38,11 @@ for e in ext4_walk(v):
 - Linear and htree directories, symlinks (fast, slow, inline), inline data, hard-link detection.
 - Extended attributes including `security.selinux` and `security.capability`.
 - `ext4_extract`: files to `rootfs`, everything else (symlinks, devices, modes, owners, xattrs) to a manifest; unsafe names are refused.
+- `ext4.writer` / `ext4_file_pack`: build an Android-style ext4 image (4096-byte blocks, 256-byte inodes, extents, no journal) from a folder and the manifest, keeping modes, owners, SELinux labels, capabilities, symlinks, devices and hard links; `ext4_regions` lists the data ranges for a sparse image writer.
+- `ext4.check.ext4_check`: read-only consistency check (bitmaps, counters, link counts).
 - Malformed input raises `ValueError`; `lenient` mode lists unreadable subtrees instead.
 
-Runtime: DaoMai/Tigr on Windows x64. Not supported: compressed filesystems, decryption, checksum verification, writing (planned for 0.2.0).
+Runtime: DaoMai/Tigr on Windows x64. Not supported: compressed filesystems, decryption, checksum verification (reading), journal/checksums/htree (writing).
 
 ## Origin
 

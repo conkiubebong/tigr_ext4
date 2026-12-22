@@ -256,7 +256,11 @@ class Ext4Fs:
     uuid: str
     state: int
     free_blocks: int
+    free_inodes: int
+    first_ino: int
+    reserved_gdt: int
     inode_tables: list[int]
+    gdesc: list[list[int]]
     cache: dict[int, int]
     cache_data: list[list[int]]
     cache_n: int
@@ -283,7 +287,11 @@ class Ext4Fs:
         self.uuid = ""
         self.state = 0
         self.free_blocks = 0
+        self.free_inodes = 0
+        self.first_ino = 11
+        self.reserved_gdt = 0
         self.inode_tables = []
+        self.gdesc = []
         self.cache = {}
         self.cache_data = []
         self.cache_n = 0
@@ -386,6 +394,8 @@ def ext4_open(src: Ext4Source) -> Ext4Fs:
     v.inodes_count = u32le(sb, 0x00)
     v.blocks_count = u32le(sb, 0x04)
     v.free_blocks = u32le(sb, 0x0C)
+    v.free_inodes = u32le(sb, 0x10)
+    v.reserved_gdt = u16le(sb, 0xCE)
     v.first_data_block = u32le(sb, 0x14)
     lbs: int = u32le(sb, 0x18)
     if lbs > 6:
@@ -398,6 +408,7 @@ def ext4_open(src: Ext4Source) -> Ext4Fs:
     v.inode_size = 128
     if rev >= 1:
         v.inode_size = u16le(sb, 0x58)
+        v.first_ino = u32le(sb, 0x54)
         v.compat = u32le(sb, 0x5C)
         v.incompat = u32le(sb, 0x60)
         v.ro_compat = u32le(sb, 0x64)
@@ -429,7 +440,10 @@ def ext4_open(src: Ext4Source) -> Ext4Fs:
         raise ValueError("ext4: inode count exceeds the groups")
     g: int = 0
     while g < v.group_count:
-        v.inode_tables.append(_group_inode_table(v, g))
+        v.gdesc.append(_group_desc(v, g))
+        v.inode_tables.append(_desc_field(v, g, 8, 0x28))
+        if v.inode_tables[g] >= v.blocks_count:
+            raise ValueError("ext4: inode table of group " + str(g) + " is outside the image")
         g += 1
     return v
 
@@ -455,7 +469,7 @@ def _has_super(v: Ext4Fs, g: int) -> bool:
     return False
 
 
-def _group_inode_table(v: Ext4Fs, g: int) -> int:
+def _group_desc(v: Ext4Fs, g: int) -> list[int]:
     bs: int = v.block_size
     dpb: int = bs // v.desc_size
     off: int = 0
@@ -470,11 +484,23 @@ def _group_inode_table(v: Ext4Fs, g: int) -> int:
     d: list[int] = v.src.read(off, v.desc_size)
     if len(d) < v.desc_size:
         raise ValueError("ext4: group descriptor is truncated")
-    t: int = u32le(d, 8)
+    return d
+
+
+def _desc_field(v: Ext4Fs, g: int, lo: int, hi: int) -> int:
+    """A 32-bit descriptor field (block number), joined with its high half on 64-bit descriptors."""
+    d: list[int] = v.gdesc[g]
+    t: int = u32le(d, lo)
     if v.desc_size >= 64:
-        t = t | (u32le(d, 0x28) << 32)
-    if t >= v.blocks_count:
-        raise ValueError("ext4: inode table of group " + str(g) + " is outside the image")
+        t = t | (u32le(d, hi) << 32)
+    return t
+
+
+def _desc_count(v: Ext4Fs, g: int, lo: int, hi: int) -> int:
+    d: list[int] = v.gdesc[g]
+    t: int = u16le(d, lo)
+    if v.desc_size >= 64:
+        t = t | (u16le(d, hi) << 16)
     return t
 
 
@@ -643,8 +669,13 @@ def _indirect(v: Ext4Fs, pblk: int, lvl: int, base: int, limit: int, out: list[i
 
 def inode_extents(v: Ext4Fs, n: Inode) -> list[int]:
     """The mapping of the inode as flat quads [logical block, length, uninitialized(0/1), physical block]."""
+    _load_extents(v, n)
+    return n.ext[0:len(n.ext)]
+
+
+def _load_extents(v: Ext4Fs, n: Inode) -> None:
     if n.ext_ready:
-        return n.ext
+        return
     out: list[int] = []
     if (n.flags & FL_INLINE_DATA) == 0:
         if (n.flags & FL_EXTENTS) != 0:
@@ -665,7 +696,6 @@ def inode_extents(v: Ext4Fs, n: Inode) -> list[int]:
             _indirect(v, u32le(n.block, 56), 3, 12 + ppb + ppb * ppb, limit, out)
     n.ext = out
     n.ext_ready = True
-    return out
 
 
 # ---------------------------------------------------------------- content
@@ -699,7 +729,8 @@ def ext4_read_range(v: Ext4Fs, n: Inode, off: int, count: int) -> list[int]:
     if (n.flags & FL_INLINE_DATA) != 0:
         return _inline_data(v, n)[off:end]
     bs: int = v.block_size
-    ex: list[int] = inode_extents(v, n)
+    _load_extents(v, n)
+    ex: list[int] = n.ext
     out: list[int] = []
     pos: int = off
     i: int = 0
@@ -1006,6 +1037,66 @@ def ext4_walk(v: Ext4Fs) -> list[Ext4Entry]:
     dirs[str(ROOT_INO)] = True
     seen: dict[str, int] = {}
     _walk_dir(v, rn, "", out, seen, dirs, 0)
+    return out
+
+
+def read_block(v: Ext4Fs, blk: int) -> list[int]:
+    """One block of the image (cached); raises ValueError outside the image."""
+    return _block(v, blk)
+
+
+def group_has_super(v: Ext4Fs, g: int) -> bool:
+    """True when group `g` holds a (backup) superblock and descriptor table."""
+    return _has_super(v, g)
+
+
+def group_desc_field(v: Ext4Fs, g: int, lo: int, hi: int) -> int:
+    """Block number stored in group descriptor `g` at offset `lo` (high half at `hi` for 64-bit descriptors)."""
+    return _desc_field(v, g, lo, hi)
+
+
+def group_desc_count(v: Ext4Fs, g: int, lo: int, hi: int) -> int:
+    """16-bit counter of group descriptor `g` at `lo` (high half at `hi` for 64-bit descriptors)."""
+    return _desc_count(v, g, lo, hi)
+
+
+def _tree_nodes(v: Ext4Fs, d: list[int], out: list[int], level: int) -> None:
+    if level > 6 or len(d) < 12 or u16le(d, 0) != EXTENT_MAGIC:
+        raise ValueError("ext4: bad extent header")
+    if u16le(d, 6) == 0:
+        return
+    i: int = 0
+    while i < u16le(d, 2) and 12 + i * 12 + 12 <= len(d):
+        leaf: int = u32le(d, 12 + i * 12 + 4) | (u16le(d, 12 + i * 12 + 8) << 32)
+        out.append(leaf)
+        _tree_nodes(v, _block(v, leaf), out, level + 1)
+        i += 1
+
+
+def _ind_nodes(v: Ext4Fs, pblk: int, lvl: int, out: list[int]) -> None:
+    if pblk == 0 or pblk >= v.blocks_count:
+        return
+    out.append(pblk)
+    if lvl > 1:
+        d: list[int] = _block(v, pblk)
+        i: int = 0
+        while i < v.block_size // 4:
+            _ind_nodes(v, u32le(d, i * 4), lvl - 1, out)
+            i += 1
+
+
+def inode_tree_blocks(v: Ext4Fs, n: Inode) -> list[int]:
+    """Blocks that hold the mapping itself: extent index/leaf nodes, or the
+    indirect blocks of an old block map (not the data blocks)."""
+    out: list[int] = []
+    if (n.flags & FL_INLINE_DATA) != 0:
+        return out
+    if (n.flags & FL_EXTENTS) != 0:
+        _tree_nodes(v, n.block, out, 0)
+    else:
+        _ind_nodes(v, u32le(n.block, 48), 1, out)
+        _ind_nodes(v, u32le(n.block, 52), 2, out)
+        _ind_nodes(v, u32le(n.block, 56), 3, out)
     return out
 
 
