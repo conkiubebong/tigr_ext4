@@ -1,0 +1,14 @@
+{
+  "name": "tigr_ext4",
+  "description": "ext4 filesystem image reader, extractor and writer in pure Tigr",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "ext4"
+  ],
+  "verified_targets": []
+}
