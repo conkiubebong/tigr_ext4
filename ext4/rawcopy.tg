@@ -1,0 +1,65 @@
+"""File-to-file copies through one raw memory block (Windows).
+
+File data never becomes a `list[int]`: it goes from `ReadFile` to `WriteFile`
+through the same buffer, so copying runs at disk speed."""
+
+import mem
+from win32.file import File, FILE_BEGIN
+from win32.path import full_path
+from win32.errors import error_text
+
+BLOCK: int = 1048576
+
+
+def long_path(path: str) -> str:
+    """The path as the Win32 API wants it: long paths get the `\\\\?\\` prefix."""
+    if len(path) < 248 or path.startswith("\\\\?\\"):
+        return path
+    full: str = full_path(path)
+    if full == "":
+        return path
+    if full.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + full[2:]
+    return "\\\\?\\" + full
+
+
+def require_open(f: File) -> None:
+    """Raise ValueError when opening `f` failed."""
+    if not f.valid:
+        raise ValueError("ext4: cannot open " + f.path + ": " + error_text(f.code))
+
+
+class RawCopier:
+    """One reusable transfer buffer; call `close` when done."""
+    block: int
+
+    def __init__(self) -> None:
+        self.block = mem.alloc(BLOCK)
+
+    def copy(self, src: File, src_off: int, dst: File, dst_off: int, n: int) -> int:
+        """Copy `n` bytes from `src` at `src_off` to `dst` at `dst_off`. Returns
+        the bytes copied, fewer only when `src` ends first. Raises ValueError on
+        an I/O failure."""
+        if not src.seek(src_off, FILE_BEGIN):
+            raise ValueError("ext4: cannot seek in " + src.path + ": " + error_text(src.code))
+        if not dst.seek(dst_off, FILE_BEGIN):
+            raise ValueError("ext4: cannot seek in " + dst.path + ": " + error_text(dst.code))
+        done: int = 0
+        while done < n:
+            want: int = n - done
+            if want > BLOCK:
+                want = BLOCK
+            got: int = src.read_block(self.block, want)
+            if got < 0:
+                raise ValueError("ext4: cannot read " + src.path + ": " + error_text(src.code))
+            if got == 0:
+                break
+            if not dst.write_block(self.block, got):
+                raise ValueError("ext4: cannot write " + dst.path + ": " + error_text(dst.code))
+            done += got
+        return done
+
+    def close(self) -> None:
+        if self.block != 0:
+            mem.free(self.block)
+            self.block = 0

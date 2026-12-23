@@ -33,6 +33,10 @@ class DataSource:
     def read(self, path: str, off: int, n: int) -> list[int]:
         return []
 
+    def host_file(self, path: str) -> str:
+        """The disk file behind `path`, or empty when the content is not one."""
+        return ""
+
 
 class MemData(DataSource):
     """File contents held in memory."""
@@ -67,6 +71,12 @@ class ImageSink:
 
     def finish(self, total: int) -> None:
         pass
+
+    def copy_from(self, off: int, src: str, pos: int, n: int) -> bool:
+        """Put `n` bytes of the file `src`, from `pos`, at image offset `off`.
+        False when this sink cannot copy from a file (the caller then uses
+        `write`); raises ValueError when `src` is too short."""
+        return False
 
 
 class MemSink(ImageSink):
@@ -1311,6 +1321,7 @@ def ext4_write_image(p: Ext4Plan, data: DataSource, sink: ImageSink) -> None:
         runs: list[int] = p.file_runs[f]
         pos: int = 0
         r: int = 0
+        host: str = data.host_file(path)
         while r < len(runs):
             at: int = runs[r] * p.bs
             span: int = runs[r + 1] * p.bs
@@ -1321,10 +1332,11 @@ def ext4_write_image(p: Ext4Plan, data: DataSource, sink: ImageSink) -> None:
                     want = PIECE
                 if want > size - pos:
                     want = size - pos
-                chunk: list[int] = data.read(path, pos, want)
-                if len(chunk) != want:
-                    raise ValueError("ext4: file '" + path + "' is shorter than its size")
-                sink.write(at + done, chunk)
+                if host == "" or not sink.copy_from(at + done, host, pos, want):
+                    chunk: list[int] = data.read(path, pos, want)
+                    if len(chunk) != want:
+                        raise ValueError("ext4: file '" + path + "' is shorter than its size")
+                    sink.write(at + done, chunk)
                 done += want
                 pos += want
             r += 2

@@ -152,6 +152,15 @@ class Ext4Source:
         """Image size in bytes."""
         return 0
 
+    def host_file(self) -> str:
+        """Path of the file the image lives in, so data can be copied file to
+        file; empty when there is none."""
+        return ""
+
+    def host_base(self) -> int:
+        """Byte offset of the image inside `host_file`."""
+        return 0
+
 
 class MemSource(Ext4Source):
     """An image held in memory."""

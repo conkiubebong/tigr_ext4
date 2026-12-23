@@ -12,13 +12,18 @@ directories and a manifest `ext4.txt`:
 `kind` is file, dir, symlink, chr, blk, fifo, sock or hardlink (then `target`
 is the path of the first link). The root is the path `.`. Symlinks, devices,
 sockets and pipes live only in the manifest; modes, owners and attributes such
-as `security.selinux` and `security.capability` are kept there too. Windows
-build: uses `tigrfs_windows`.
+as `security.selinux` and `security.capability` are kept there too. A name Windows
+cannot hold, or one that differs from a sibling only by letter case, is stored
+under another name; `names.txt` then lists `path <TAB> path-below-rootfs`, and
+the image built from the folder has the original names again. Windows build:
+uses `tigrfs_windows`.
 """
 
 import tigrfs_windows as fs
+from win32.file import File, open_read, create, FILE_BEGIN
+from ext4.rawcopy import RawCopier, long_path, require_open
 from ext4 import Ext4Source, Ext4Fs, Ext4Entry, Xattr, Inode, ext4_open, ext4_walk, ext4_inode, ext4_lookup, ext4_read_range
-from ext4 import ext4_read_inode, ext4_unsafe_name, hex_of, S_IFDIR
+from ext4 import ext4_read_inode, ext4_unsafe_name, hex_of, inode_extents, S_IFDIR, FL_INLINE_DATA
 from ext4.writer import DataSource, ImageSink, Ext4Params, Ext4Plan, Manifest, ext4_parse_manifest, ext4_plan, ext4_write_image
 
 WINDOW: int = 65536
@@ -40,6 +45,12 @@ class FileSource(Ext4Source):
         self.total = fs.file_size(path)
         self.win_off = 0
         self.win = []
+
+    def host_file(self) -> str:
+        return self.path
+
+    def host_base(self) -> int:
+        return self.base
 
     def size(self) -> int:
         n: int = self.total - self.base
@@ -78,6 +89,50 @@ def _disk(root: str, name: str) -> str:
     return fs.path_join(root, name.replace("/", "\\"))
 
 
+def _disk_name(name: str) -> str:
+    """A Windows file name for `name`, the same when it already is one."""
+    out: str = ""
+    for ch in name:
+        if ord(ch) < 32 or "<>:\"|?*\\".find(ch) >= 0:
+            out += "_"
+        else:
+            out += ch
+    if out.endswith(" ") or out.endswith("."):
+        out += "_"
+    low: str = out.lower()
+    dot: int = low.find(".")
+    if dot >= 0:
+        low = low[0:dot]
+    if low == "con" or low == "prn" or low == "aux" or low == "nul" or (len(low) == 4 and (low[0:3] == "com" or low[0:3] == "lpt") and low[3] >= "1" and low[3] <= "9"):
+        out = "_" + out
+    return out
+
+
+def _parent(p: str) -> str:
+    i: int = p.rfind("/")
+    if i < 0:
+        return ""
+    return p[0:i]
+
+
+def ext4_disk_names(srcdir: str) -> dict[str, str]:
+    """manifest path -> path below `rootfs`, for the entries stored under another name."""
+    out: dict[str, str] = {}
+    path: str = fs.path_join(srcdir, "names.txt")
+    if fs.is_file(path):
+        for line in fs.read_text(path).split("\n"):
+            f: list[str] = line.split("\t")
+            if len(f) == 2:
+                out[f[0]] = f[1].strip()
+    return out
+
+
+def _rel(names: dict[str, str], path: str) -> str:
+    if path in names:
+        return names[path]
+    return path
+
+
 def _clean_field(s: str) -> bool:
     return s.find("\t") < 0 and s.find("\n") < 0 and s.find("\r") < 0
 
@@ -97,6 +152,12 @@ def ext4_extract(v: Ext4Fs, outdir: str) -> int:
     lines.append("inodes=" + str(v.inodes_count))
     lines.append("label=" + v.label)
     lines.append("uuid=" + v.uuid)
+    host: str = v.src.host_file()
+    copier: RawCopier = RawCopier()
+    image: File = open_read(long_path(host))
+    diskof: dict[str, str] = {}
+    used: dict[str, bool] = {}
+    renamed: list[str] = []
     for e in entries:
         if e.path != "." and ext4_unsafe_name(e.path):
             raise ValueError("ext4: unsafe entry name '" + e.path + "'")
@@ -113,17 +174,68 @@ def ext4_extract(v: Ext4Fs, outdir: str) -> int:
                 lines.append("x\t" + a.name + "\t" + hex_of(a.value))
         if e.path == ".":
             continue
+        up: str = _parent(e.path)
+        base: str = e.path[len(up) + 1:len(e.path)] if up != "" else e.path
+        want: str = _disk_name(base)
+        cand: str = want
+        k: int = 2
+        while (up + "/" + cand.lower()) in used:
+            cand = want + "~" + str(k)
+            k += 1
+        used[up + "/" + cand.lower()] = True
+        rel: str = cand
+        if up != "":
+            rel = (diskof[up] if up in diskof else up) + "/" + cand
+        diskof[e.path] = rel
+        if rel != e.path:
+            renamed.append(e.path + "\t" + rel)
         if kind == "dir":
-            fs.create_dir_all(_disk(root, e.path))
+            fs.create_dir_all(_disk(root, rel))
         elif kind == "file":
-            _write_file(v, e, _disk(root, e.path))
+            n: Inode = ext4_inode(v, e.ino)
+            dst: str = _disk(root, rel)
+            fs.create_dir_all(fs.path_dir(dst))
+            if host == "" or (n.flags & FL_INLINE_DATA) != 0:
+                _write_file(v, e, n, dst)
+            else:
+                require_open(image)
+                _copy_extents(v, n, e, image, dst, copier)
+    image.close()
+    copier.close()
     fs.write_text(fs.path_join(outdir, "ext4.txt"), "\n".join(lines) + "\n")
+    if len(renamed) > 0:
+        fs.write_text(fs.path_join(outdir, "names.txt"), "\n".join(renamed) + "\n")
     return len(entries)
 
 
-def _write_file(v: Ext4Fs, e: Ext4Entry, dst: str) -> None:
-    n: Inode = ext4_inode(v, e.ino)
-    fs.create_dir_all(fs.path_dir(dst))
+def _copy_extents(v: Ext4Fs, n: Inode, e: Ext4Entry, image: File, dst: str, copier: RawCopier) -> None:
+    """Write the file by copying its extents straight out of the image; holes
+    and uninitialized extents stay zero."""
+    out: File = create(long_path(dst))
+    require_open(out)
+    ex: list[int] = inode_extents(v, n)
+    bs: int = v.block_size
+    base: int = v.src.host_base()
+    end: int = 0
+    i: int = 0
+    while i < len(ex):
+        off: int = ex[i] * bs
+        if off < n.size and ex[i + 2] == 0:
+            length: int = ex[i + 1] * bs
+            if off + length > n.size:
+                length = n.size - off
+            if copier.copy(image, base + ex[i + 3] * bs, out, off, length) != length:
+                out.close()
+                raise ValueError("ext4: file data is truncated: " + e.path)
+            if off + length > end:
+                end = off + length
+        i += 4
+    out.close()
+    if end < n.size:
+        fs.truncate(dst, n.size)
+
+
+def _write_file(v: Ext4Fs, e: Ext4Entry, n: Inode, dst: str) -> None:
     fs.write_file(dst, [])
     pos: int = 0
     while pos < n.size:
@@ -162,27 +274,58 @@ class FileSink(ImageSink):
     """Writes the image into a file piece by piece; only data regions are
     written and `finish` sets the final size."""
     path: str
+    out: File
+    src: File
+    src_path: str
+    copier: RawCopier
 
     def __init__(self, path: str) -> None:
         self.path = path
-        fs.write_file(path, [])
+        self.out = create(long_path(path))
+        require_open(self.out)
+        self.src_path = ""
+        self.src = open_read("")
+        self.copier = RawCopier()
 
     def write(self, off: int, data: list[int]) -> None:
-        fs.write_range(self.path, off, data)
+        if not self.out.seek(off, FILE_BEGIN) or not self.out.write(data):
+            raise ValueError("ext4: cannot write " + self.path)
+
+    def copy_from(self, off: int, src: str, pos: int, n: int) -> bool:
+        if src != self.src_path:
+            self.src.close()
+            self.src = open_read(src)
+            require_open(self.src)
+            self.src_path = src
+        if self.copier.copy(self.src, pos, self.out, off, n) != n:
+            raise ValueError("ext4: file '" + src + "' is shorter than its size")
+        return True
+
+    def close(self) -> None:
+        """Release the handles (safe to call twice)."""
+        self.src.close()
+        self.out.close()
+        self.copier.close()
 
     def finish(self, total: int) -> None:
+        self.close()
         fs.truncate(self.path, total)
 
 
 class DirData(DataSource):
     """File contents read from a folder (`rootfs` of an extraction)."""
     root: str
+    names: dict[str, str]
 
-    def __init__(self, root: str) -> None:
+    def __init__(self, root: str, names: dict[str, str] = {}) -> None:
         self.root = root
+        self.names = names
 
     def read(self, path: str, off: int, n: int) -> list[int]:
-        return fs.read_range(_disk(self.root, path), off, n)
+        return fs.read_range(_disk(self.root, _rel(self.names, path)), off, n)
+
+    def host_file(self, path: str) -> str:
+        return long_path(_disk(self.root, _rel(self.names, path)))
 
 
 def _scan(root: str, prefix: str, found: list[str], kinds: list[str]) -> None:
@@ -211,12 +354,16 @@ def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extr
     root: str = fs.path_join(srcdir, "rootfs")
     seen: dict[str, bool] = {}
     mtime: int = 0
+    names: dict[str, str] = ext4_disk_names(srcdir)
+    origin: dict[str, str] = {}
+    for n in names:
+        origin[names[n].lower()] = n
     for e in man.entries:
-        seen[e.path] = True
+        seen[_rel(names, e.path).lower()] = True
         if e.path == ".":
             mtime = e.mtime
         if e.kind == "file" and e.link_of == "":
-            dp: str = _disk(root, e.path)
+            dp: str = _disk(root, _rel(names, e.path))
             if not fs.is_file(dp):
                 raise ValueError("ext4: file listed in ext4.txt is missing: " + e.path)
             e.size = fs.file_size(dp)
@@ -224,17 +371,33 @@ def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extr
         found: list[str] = []
         kinds: list[str] = []
         _scan(root, "", found, kinds)
+        # a folder that was added keeps its disk name, one under a renamed folder
+        # belongs to the folder that was renamed
+        as_path: dict[str, str] = {}
         k: int = 0
         while k < len(found):
-            if found[k] not in seen:
+            rel: str = found[k]
+            up: str = _parent(rel)
+            base: str = rel[len(up) + 1:len(rel)] if up != "" else rel
+            real: str = rel
+            if rel.lower() in origin:
+                real = origin[rel.lower()]
+            elif up.lower() in origin:
+                real = origin[up.lower()] + "/" + base
+            elif up in as_path:
+                real = as_path[up] + "/" + base
+            as_path[rel] = real
+            if rel.lower() not in seen:
+                if real != rel:
+                    names[real] = rel
                 ne: Ext4Entry = Ext4Entry()
-                ne.path = found[k]
+                ne.path = real
                 ne.kind = kinds[k]
                 ne.mode = 420
                 if kinds[k] == "dir":
                     ne.mode = 493
                 else:
-                    ne.size = fs.file_size(_disk(root, found[k]))
+                    ne.size = fs.file_size(_disk(root, rel))
                 ne.mtime = mtime
                 ne.atime = mtime
                 ne.ctime = mtime
@@ -253,10 +416,30 @@ def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extr
     return ext4_plan(man.entries, p)
 
 
+def _plan_names(srcdir: str, plan: Ext4Plan) -> dict[str, str]:
+    """names.txt plus the files added below a renamed folder."""
+    names: dict[str, str] = ext4_disk_names(srcdir)
+    if len(names) == 0:
+        return names
+    for path in plan.file_paths:
+        if path not in names:
+            up: str = _parent(path)
+            while up != "" and up not in names:
+                up = _parent(up)
+            if up != "":
+                names[path] = names[up] + path[len(up):len(path)]
+    return names
+
+
 def ext4_file_pack(srcdir: str, dst: str, min_blocks: int = 0, extra_blocks: int = 0, extra_inodes: int = 0) -> Ext4Plan:
     """Build the ext4 image `dst` from a folder made by `ext4_extract`. Only
     data regions are written (the rest is a hole of zeros); the file ends at
     the full image size. Returns the plan (see `ext4.writer.ext4_regions`)."""
     plan: Ext4Plan = ext4_file_plan(srcdir, min_blocks, extra_blocks, extra_inodes)
-    ext4_write_image(plan, DirData(fs.path_join(srcdir, "rootfs")), FileSink(dst))
+    sink: FileSink = FileSink(dst)
+    try:
+        ext4_write_image(plan, DirData(fs.path_join(srcdir, "rootfs"), _plan_names(srcdir, plan)), sink)
+    except ValueError as err:
+        sink.close()
+        raise err
     return plan

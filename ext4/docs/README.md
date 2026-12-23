@@ -50,3 +50,7 @@ See [Writing images](writer.md): `ext4_plan`, `ext4_write_image`, `ext4_build`, 
 | `ext4_file_pack(dir, dst, min_blocks=0, extra_blocks=0, extra_inodes=0) -> Ext4Plan` | build the image `dst` from `dir\rootfs` + `dir\ext4.txt` |
 | `ext4_file_plan(dir, ...)` | the plan only (to get `ext4_regions` for a sparse image) |
 | `FileSink`, `DirData` | the on-disk sink and data source used by the above |
+
+## Folder round trip
+
+File data is copied in large blocks (`ext4.rawcopy`). Names that cannot exist side by side on Windows are written under other names and listed in `names.txt` (`path<TAB>name on disk`); `ext4_disk_names(srcdir)` reads it back.
