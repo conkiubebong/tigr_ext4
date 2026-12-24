@@ -17,8 +17,17 @@
     "extract",
     "rom"
   ],
-  "latest": "v0.3.0",
+  "latest": "v0.4.0",
   "versions": {
+    "v0.4.0": {
+      "url": "https://github.com/conkiubebong/tigr_ext4/releases/download/v0.4.0/tigr_ext4-v0.4.0.zip",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "date": "2026-12-25",
+      "dependencies": {
+        "tigr_fs": "v0.2.5",
+        "tigr_win32": "v0.2.2"
+      }
+    },
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_ext4/releases/download/v0.1.0/tigr_ext4-v0.1.0.zip",
       "sha256": "5c22d5fd08456b19f28cbcc19c0dd1e2c71d5ee6d2cc0c9979c254966523c73e",

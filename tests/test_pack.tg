@@ -128,13 +128,11 @@ ed: Ext4Fs = ext4_file_open(dst2)
 t.ok(len(ext4_check(ed)) == 0, "edited repack is consistent")
 t.ok(ext4_read_range(ed, ext4_inode(ed, ext4_lookup(ed, "new.txt")), 0, 100) == fixture.text("added"), "added file")
 t.ok(ext4_read_range(ed, ext4_inode(ed, ext4_lookup(ed, "hello.txt")), 0, 100) == fixture.text("changed text, longer\n"), "changed file")
-missing: bool = False
 fs.remove_file(fs.path_join(work, "x1\\rootfs\\big"))
-try:
-    ext4_file_pack(fs.path_join(work, "x1"), fs.path_join(work, "never.img"))
-except ValueError:
-    missing = True
-t.ok(missing, "a file listed in the manifest and gone is an error")
+ext4_file_pack(fs.path_join(work, "x1"), fs.path_join(work, "less.img"))
+less: Ext4Fs = ext4_file_open(fs.path_join(work, "less.img"))
+gone: bool = ext4_lookup(less, "big") < 0
+t.ok(gone and len(ext4_check(less)) == 0, "a file deleted from the folder is left out of the image")
 
 # 2. several groups and a depth-1 extent tree: 1 KiB blocks, 8 MiB per group
 entries: list[Ext4Entry] = []

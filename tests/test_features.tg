@@ -1,0 +1,56 @@
+import tigrfs_windows as fs
+from ext4 import Ext4Fs, ext4_walk
+from ext4.check import ext4_check
+from ext4.files import ext4_file_open, ext4_file_extract, ext4_file_pack, ext4_file_read
+from ext4.features import ext4_match_features, ext4_desc_checksum
+import fixture
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+work: str = "ext4-features-work"
+fs.create_dir_all(work)
+fs.write_file(work + "\\fx.img", fixture.build())
+src: str = work + "\\x"
+ext4_file_extract(work + "\\fx.img", src)
+img: str = work + "\\a.img"
+# more than one block group, so that there is a backup superblock and table
+ext4_file_pack(src, img, 40000)
+before: Ext4Fs = ext4_file_open(img)
+t.ok((before.ro_compat & 0x10) == 0, "writer has no gdt_csum")
+got: list[int] = ext4_match_features(img, 0x28, 0x242, 0x7B)
+after: Ext4Fs = ext4_file_open(img)
+t.ok(after.compat == got[0] and after.incompat == got[1] and after.ro_compat == got[2], "flags returned")
+t.ok((after.compat & 0x20) != 0 and (after.incompat & 0x200) != 0 and (after.ro_compat & 0x10) != 0, "flags added")
+t.ok(after.group_count > 1, "two groups")
+for block in [after.first_data_block, after.first_data_block + after.blocks_per_group]:
+    at: int = 1024 if block == after.first_data_block else block * after.block_size
+    sb: list[int] = fs.read_range(img, at, 1024)
+    gd: list[int] = fs.read_range(img, (block + 1) * after.block_size, after.group_count * 32)
+    for g in range(after.group_count):
+        d: list[int] = gd[g * 32:g * 32 + 32]
+        t.ok(d[30] + d[31] * 256 == ext4_desc_checksum(sb[0x68:0x78], g, d), "checksum " + str(block) + " " + str(g))
+    t.ok((sb[0x64] & 0x10) != 0, "superblock at " + str(block))
+t.ok(len(ext4_check(after)) == 0, "check is clean")
+t.ok(ext4_file_read(img, "hello.txt") == fixture.text("hello ext4\n"), "file still reads")
+again: list[int] = ext4_match_features(img, 0x28, 0x242, 0x7B)
+t.ok(again == got, "second run changes nothing")
+fs.remove_all(work)
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

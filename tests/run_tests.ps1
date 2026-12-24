@@ -20,7 +20,7 @@ try {
     & $Daomai install tigr_win32-0.2.2
     if ($LASTEXITCODE -ne 0) { Write-Host 'FAILED installing dependencies'; $failed++ }
     else {
-        foreach ($name in 'test_files', 'test_pack') {
+        foreach ($name in 'test_files', 'test_pack', 'test_features') {
             $exe = Join-Path $out "$name.exe"
             & $Daomai build (Join-Path $PSScriptRoot "$name.tg") --path $root --path $PSScriptRoot --path (Join-Path $out 'modules\tigr_fs') --path (Join-Path $out 'modules\tigr_win32') --target=windows -o $exe
             if ($LASTEXITCODE -ne 0) { Write-Host "FAILED $name (build)"; $failed++ }

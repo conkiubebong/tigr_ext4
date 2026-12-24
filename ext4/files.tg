@@ -17,6 +17,9 @@ cannot hold, or one that differs from a sibling only by letter case, is stored
 under another name; `names.txt` then lists `path <TAB> path-below-rootfs`, and
 the image built from the folder has the original names again. Windows build:
 uses `tigrfs_windows`.
+
+Every function that takes a folder also takes `tree`, `manifest` and `names`
+to keep the files, `ext4.txt` and `names.txt` somewhere else ("" = in the folder).
 """
 
 import tigrfs_windows as fs
@@ -115,10 +118,16 @@ def _parent(p: str) -> str:
     return p[0:i]
 
 
-def ext4_disk_names(srcdir: str) -> dict[str, str]:
+def _or(path: str, folder: str, name: str) -> str:
+    if path != "":
+        return path
+    return fs.path_join(folder, name)
+
+
+def ext4_disk_names(srcdir: str, names: str = "") -> dict[str, str]:
     """manifest path -> path below `rootfs`, for the entries stored under another name."""
     out: dict[str, str] = {}
-    path: str = fs.path_join(srcdir, "names.txt")
+    path: str = _or(names, srcdir, "names.txt")
     if fs.is_file(path):
         for line in fs.read_text(path).split("\n"):
             f: list[str] = line.split("\t")
@@ -137,12 +146,12 @@ def _clean_field(s: str) -> bool:
     return s.find("\t") < 0 and s.find("\n") < 0 and s.find("\r") < 0
 
 
-def ext4_extract(v: Ext4Fs, outdir: str) -> int:
+def ext4_extract(v: Ext4Fs, outdir: str, tree: str = "", manifest: str = "", names: str = "") -> int:
     """Extract the whole tree of `v` into `outdir` (`rootfs` and `ext4.txt`).
     Returns the number of entries. Raises ValueError for an unsafe name or a
     corrupt image."""
     entries: list[Ext4Entry] = ext4_walk(v)
-    root: str = fs.path_join(outdir, "rootfs")
+    root: str = _or(tree, outdir, "rootfs")
     fs.create_dir_all(root)
     lines: list[str] = []
     lines.append("ext4 1")
@@ -202,9 +211,9 @@ def ext4_extract(v: Ext4Fs, outdir: str) -> int:
                 _copy_extents(v, n, e, image, dst, copier)
     image.close()
     copier.close()
-    fs.write_text(fs.path_join(outdir, "ext4.txt"), "\n".join(lines) + "\n")
+    fs.write_text(_or(manifest, outdir, "ext4.txt"), "\n".join(lines) + "\n")
     if len(renamed) > 0:
-        fs.write_text(fs.path_join(outdir, "names.txt"), "\n".join(renamed) + "\n")
+        fs.write_text(_or(names, outdir, "names.txt"), "\n".join(renamed) + "\n")
     return len(entries)
 
 
@@ -251,9 +260,9 @@ def _write_file(v: Ext4Fs, e: Ext4Entry, n: Inode, dst: str) -> None:
         fs.truncate(dst, n.size)
 
 
-def ext4_file_extract(src: str, outdir: str, base: int = 0) -> int:
+def ext4_file_extract(src: str, outdir: str, base: int = 0, tree: str = "", manifest: str = "", names: str = "") -> int:
     """Extract image file `src` into folder `outdir`. Returns the number of entries."""
-    return ext4_extract(ext4_file_open(src, base), outdir)
+    return ext4_extract(ext4_file_open(src, base), outdir, tree, manifest, names)
 
 
 def ext4_file_list(src: str, base: int = 0) -> list[Ext4Entry]:
@@ -342,31 +351,48 @@ def _scan(root: str, prefix: str, found: list[str], kinds: list[str]) -> None:
             kinds.append("file")
 
 
-def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extra_inodes: int = 0) -> Ext4Plan:
+def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extra_inodes: int = 0, tree: str = "", manifest: str = "", names: str = "") -> Ext4Plan:
     """Plan an image from a folder made by `ext4_extract` (`rootfs` and
     `ext4.txt`). File sizes come from the files on disk; files of `rootfs`
-    that the manifest does not list are added (0644, directories 0755, owner 0).
-    Raises ValueError when `ext4.txt` is missing or a listed file is gone."""
-    mp: str = fs.path_join(srcdir, "ext4.txt")
+    that the manifest does not list are added (0644, directories 0755, owner 0);
+    listed files and folders that were deleted are left out.
+    Raises ValueError when `ext4.txt` or the files folder is missing."""
+    mp: str = _or(manifest, srcdir, "ext4.txt")
     if not fs.is_file(mp):
         raise ValueError("ext4: ext4.txt not found in " + srcdir)
     man: Manifest = ext4_parse_manifest(fs.read_text(mp))
-    root: str = fs.path_join(srcdir, "rootfs")
+    root: str = _or(tree, srcdir, "rootfs")
+    if not fs.is_dir(root):
+        raise ValueError("ext4: files folder not found: " + root)
     seen: dict[str, bool] = {}
     mtime: int = 0
-    names: dict[str, str] = ext4_disk_names(srcdir)
+    disk_names: dict[str, str] = ext4_disk_names(srcdir, names)
     origin: dict[str, str] = {}
-    for n in names:
-        origin[names[n].lower()] = n
+    for n in disk_names:
+        origin[disk_names[n].lower()] = n
+    gone: dict[str, bool] = {}
+    kept: list[Ext4Entry] = []
     for e in man.entries:
-        seen[_rel(names, e.path).lower()] = True
         if e.path == ".":
             mtime = e.mtime
-        if e.kind == "file" and e.link_of == "":
-            dp: str = _disk(root, _rel(names, e.path))
-            if not fs.is_file(dp):
-                raise ValueError("ext4: file listed in ext4.txt is missing: " + e.path)
-            e.size = fs.file_size(dp)
+        else:
+            if _parent(e.path) in gone:
+                gone[e.path] = True
+                continue
+            if e.link_of != "" and e.link_of in gone:
+                raise ValueError("ext4: " + e.link_of + " was deleted but its hard link " + e.path + " remains")
+            if e.kind == "dir" and not fs.is_dir(_disk(root, _rel(disk_names, e.path))):
+                gone[e.path] = True
+                continue
+            if e.kind == "file" and e.link_of == "":
+                dp: str = _disk(root, _rel(disk_names, e.path))
+                if not fs.is_file(dp):
+                    gone[e.path] = True
+                    continue
+                e.size = fs.file_size(dp)
+        seen[_rel(disk_names, e.path).lower()] = True
+        kept.append(e)
+    man.entries = kept
     if fs.is_dir(root):
         found: list[str] = []
         kinds: list[str] = []
@@ -389,7 +415,7 @@ def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extr
             as_path[rel] = real
             if rel.lower() not in seen:
                 if real != rel:
-                    names[real] = rel
+                    disk_names[real] = rel
                 ne: Ext4Entry = Ext4Entry()
                 ne.path = real
                 ne.kind = kinds[k]
@@ -416,9 +442,9 @@ def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extr
     return ext4_plan(man.entries, p)
 
 
-def _plan_names(srcdir: str, plan: Ext4Plan) -> dict[str, str]:
+def _plan_names(srcdir: str, plan: Ext4Plan, names_path: str = "") -> dict[str, str]:
     """names.txt plus the files added below a renamed folder."""
-    names: dict[str, str] = ext4_disk_names(srcdir)
+    names: dict[str, str] = ext4_disk_names(srcdir, names_path)
     if len(names) == 0:
         return names
     for path in plan.file_paths:
@@ -431,14 +457,14 @@ def _plan_names(srcdir: str, plan: Ext4Plan) -> dict[str, str]:
     return names
 
 
-def ext4_file_pack(srcdir: str, dst: str, min_blocks: int = 0, extra_blocks: int = 0, extra_inodes: int = 0) -> Ext4Plan:
+def ext4_file_pack(srcdir: str, dst: str, min_blocks: int = 0, extra_blocks: int = 0, extra_inodes: int = 0, tree: str = "", manifest: str = "", names: str = "") -> Ext4Plan:
     """Build the ext4 image `dst` from a folder made by `ext4_extract`. Only
     data regions are written (the rest is a hole of zeros); the file ends at
     the full image size. Returns the plan (see `ext4.writer.ext4_regions`)."""
-    plan: Ext4Plan = ext4_file_plan(srcdir, min_blocks, extra_blocks, extra_inodes)
+    plan: Ext4Plan = ext4_file_plan(srcdir, min_blocks, extra_blocks, extra_inodes, tree, manifest, names)
     sink: FileSink = FileSink(dst)
     try:
-        ext4_write_image(plan, DirData(fs.path_join(srcdir, "rootfs"), _plan_names(srcdir, plan)), sink)
+        ext4_write_image(plan, DirData(_or(tree, srcdir, "rootfs"), _plan_names(srcdir, plan, names)), sink)
     except ValueError as err:
         sink.close()
         raise err
