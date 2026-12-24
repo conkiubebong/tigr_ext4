@@ -21,7 +21,7 @@
   "versions": {
     "v0.4.0": {
       "url": "https://github.com/conkiubebong/tigr_ext4/releases/download/v0.4.0/tigr_ext4-v0.4.0.zip",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "ff9cbec77ee9df1a37d59e4301a6b5c98bd8b57a08929d741366649d8916c4e5",
       "date": "2026-12-25",
       "dependencies": {
         "tigr_fs": "v0.2.5",
