@@ -43,11 +43,18 @@ Read and extract ext4 filesystem images (Android partitions). Data are `list[int
 
 See [Writing images](writer.md): `ext4_plan`, `ext4_write_image`, `ext4_build`, `ext4_regions`, `ext4_parse_manifest`, `Ext4Params`, `DataSource`, `ImageSink`.
 
+## API (`import ext4.like`, needs `tigr_fs`)
+
+| Function | What it does |
+| --- | --- |
+| `ext4_journal_blocks(superblock) -> int` | journal size of the image with this superblock, 0 when it has none |
+| `ext4_match_superblock(path, original)` | copy the original settings and safe feature flags into the image at `path` |
+
 ## API (`ext4.files`, writing)
 
 | Function | What it does |
 | --- | --- |
-| `ext4_file_pack(dir, dst, min_blocks=0, extra_blocks=0, extra_inodes=0) -> Ext4Plan` | build the image `dst` from `dir\rootfs` + `dir\ext4.txt` |
+| `ext4_file_pack(dir, dst, min_blocks=0, extra_blocks=0, extra_inodes=0, journal_blocks=0, holes=False) -> Ext4Plan` | build the image `dst` from `dir\rootfs` + `dir\ext4.txt` |
 | `ext4_file_plan(dir, ...)` | the plan only (to get `ext4_regions` for a sparse image) |
 | `FileSink`, `DirData` | the on-disk sink and data source used by the above |
 

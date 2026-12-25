@@ -3,6 +3,7 @@ from ext4 import Ext4Fs, ext4_walk
 from ext4.check import ext4_check
 from ext4.files import ext4_file_open, ext4_file_extract, ext4_file_pack, ext4_file_read
 from ext4.features import ext4_match_features, ext4_desc_checksum
+from ext4.like import ext4_match_superblock, ext4_journal_blocks
 import fixture
 
 
@@ -50,6 +51,34 @@ t.ok(len(ext4_check(after)) == 0, "check is clean")
 t.ok(ext4_file_read(img, "hello.txt") == fixture.text("hello ext4\n"), "file still reads")
 again: list[int] = ext4_match_features(img, 0x28, 0x242, 0x7B)
 t.ok(again == got, "second run changes nothing")
+# a journal, holes for zero blocks, and the settings of an original superblock
+data: list[int] = [7] * 4096 + [0] * 8192 + [9] * 100
+fs.write_file(src + "\\rootfs\\holes.bin", data)
+plain: str = work + "\\p.img"
+ext4_file_pack(src, plain, 40000)
+full: str = work + "\\j.img"
+ext4_file_pack(src, full, 40000, 0, 0, "", "", "", 1024, True)
+p0: Ext4Fs = ext4_file_open(plain)
+j0: Ext4Fs = ext4_file_open(full)
+t.ok((j0.compat & 0x4) != 0, "journal flag")
+whole: str = work + "\\w.img"
+ext4_file_pack(src, whole, 40000, 0, 0, "", "", "", 1024, False)
+w0: Ext4Fs = ext4_file_open(whole)
+t.ok(p0.free_blocks - w0.free_blocks == 1024, "journal blocks taken")
+t.ok(j0.free_blocks - w0.free_blocks >= 8192 // j0.block_size, "zero blocks left free")
+t.ok(len(ext4_check(j0)) == 0, "journal image checks clean")
+t.ok(ext4_file_read(full, "holes.bin") == data, "file with holes reads back")
+orig: list[int] = fs.read_range(full, 1024, 1024)
+t.ok(ext4_journal_blocks(orig) == 1024, "journal size read from the superblock")
+t.ok(ext4_journal_blocks(fs.read_range(plain, 1024, 1024)) == 0, "no journal, no size")
+orig[0x88:0x88 + 6] = [47, 99, 97, 99, 104, 101]
+orig[0x100] = 0x4C
+orig[0x101] = 0x04
+ext4_match_superblock(plain, orig)
+kept: list[int] = fs.read_range(plain, 1024, 1024)
+t.ok(kept[0x88:0x88 + 6] == [47, 99, 97, 99, 104, 101] and kept[0x100] == 0x4C and kept[0x101] == 0x04, "settings copied")
+t.ok((kept[0x5C] & 0x4) == 0, "journal flag is not copied onto an image without one")
+t.ok(len(ext4_check(ext4_file_open(plain))) == 0, "still clean")
 fs.remove_all(work)
 print(str(t.passed) + " passed, " + str(t.failed) + " failed")
 if t.failed > 0:

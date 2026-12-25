@@ -3,7 +3,8 @@
 The image looks like what Android's make_ext4fs/mke2fs produce for a read-only
 partition: block size 4096 (1024 and 2048 work too), 256-byte inodes with 32
 extra bytes, extents, sparse_super, large_file, huge_file, dir_nlink,
-extra_isize and ext_attr, no journal, no resize inode, no checksums, each group
+extra_isize and ext_attr, a journal only when `journal_blocks` asks for one, no
+resize inode, no checksums, each group
 laid out as [superblock + descriptors (sparse_super groups)] [block bitmap]
 [inode bitmap] [inode table] [data]. Files are laid out contiguously one group
 after the other, so free blocks are never written and `ext4_regions` lists
@@ -109,8 +110,12 @@ class Ext4Params:
     extra_blocks: int
     extra_inodes: int
     default_mtime: int
+    journal_blocks: int             # size of the journal (inode 8); 0: no journal
+    holes: dict[str, list[int]]     # file path -> [first block, count, ...] left unallocated
 
     def __init__(self) -> None:
+        self.journal_blocks = 0
+        self.holes = {}
         self.block_size = 4096
         self.inode_size = 256
         self.label = ""
@@ -146,8 +151,14 @@ class Ext4Plan:
     group_limit: int
     data_start: list[int]
     group_end: list[int]
+    file_logical: list[list[int]]   # first file block of each run of file_runs
+    journal_area: list[int]         # i_block of the journal inode, empty without one
+    journal_size: int
 
     def __init__(self) -> None:
+        self.file_logical = []
+        self.journal_area = []
+        self.journal_size = 0
         self.bs = 4096
         self.inode_size = 256
         self.blocks_count = 0
@@ -684,7 +695,46 @@ def _alloc(p: Ext4Plan, n: int) -> list[int]:
     return runs
 
 
-def _extent_area(p: Ext4Plan, runs: list[int]) -> list[int]:
+def _data_segments(nb: int, holes: list[int]) -> list[int]:
+    """[first block, count, ...] of a file of `nb` blocks outside its holes."""
+    out: list[int] = []
+    at: int = 0
+    i: int = 0
+    while i < len(holes):
+        if holes[i] > at:
+            out.append(at)
+            out.append(holes[i] - at)
+        at = holes[i] + holes[i + 1]
+        i += 2
+    if nb > at:
+        out.append(at)
+        out.append(nb - at)
+    return out
+
+
+def _split_runs(runs: list[int], segs: list[int], out: list[int], logical: list[int]) -> None:
+    """Cut the physical runs so that each piece covers one stretch of file blocks."""
+    r: int = 0
+    used: int = 0
+    s: int = 0
+    while s < len(segs):
+        done: int = 0
+        while done < segs[s + 1]:
+            take: int = runs[r + 1] - used
+            if take > segs[s + 1] - done:
+                take = segs[s + 1] - done
+            out.append(runs[r] + used)
+            out.append(take)
+            logical.append(segs[s] + done)
+            done += take
+            used += take
+            if used == runs[r + 1]:
+                r += 2
+                used = 0
+        s += 2
+
+
+def _extent_area(p: Ext4Plan, runs: list[int], logical: list[int] = []) -> list[int]:
     """The 60-byte i_block area of an extent-mapped inode; adds leaf blocks
     (allocated from the data area) when more than four extents are needed."""
     ex: list[int] = []
@@ -693,6 +743,8 @@ def _extent_area(p: Ext4Plan, runs: list[int]) -> list[int]:
     while i < len(runs):
         pb: int = runs[i]
         left: int = runs[i + 1]
+        if len(logical) > 0:
+            lb = logical[i // 2]
         while left > 0:
             ln: int = left
             if ln > EXTENT_MAX:
@@ -933,6 +985,12 @@ def ext4_plan(entries: list[Ext4Entry], params: Ext4Params) -> Ext4Plan:
         elif n2.kind == "file":
             if n2.link_of == "":
                 nb = (n2.size + bs - 1) // bs
+                if n2.path in params.holes:
+                    hl: list[int] = params.holes[n2.path]
+                    for h in range(1, len(hl), 2):
+                        nb -= hl[h]
+                    if len(hl) // 2 >= 4:
+                        nb += (len(hl) // 2 + 1) // ((bs - 12) // 12) + 1
         elif n2.kind == "symlink":
             tl: int = len(bytes_of(n2.target))
             if tl == 0 or tl >= bs:
@@ -953,6 +1011,8 @@ def ext4_plan(entries: list[Ext4Entry], params: Ext4Params) -> Ext4Plan:
     for q in need:
         data_blocks += q
     data_blocks += params.extra_blocks + 16
+    if params.journal_blocks > 0:
+        data_blocks += params.journal_blocks
     _geometry(p, used_inodes + params.extra_inodes, data_blocks, params.min_blocks)
     # ---- group layout
     gdt: int = (p.group_count * 32 + bs - 1) // bs
@@ -1003,14 +1063,23 @@ def ext4_plan(entries: list[Ext4Entry], params: Ext4Params) -> Ext4Plan:
         elif n3.kind == "file":
             size = n3.size
             nb2: int = (size + bs - 1) // bs
-            runs2: list[int] = _alloc(p, nb2)
-            total_blocks = nb2
-            area = _extent_area(p, runs2)
+            segs: list[int] = [0, nb2] if nb2 > 0 else []
+            if n3.path in params.holes:
+                segs = _data_segments(nb2, params.holes[n3.path])
+            held: int = 0
+            for s in range(1, len(segs), 2):
+                held += segs[s]
+            runs2: list[int] = []
+            logical: list[int] = []
+            _split_runs(_alloc(p, held), segs, runs2, logical)
+            total_blocks = held
+            area = _extent_area(p, runs2, logical)
             flags = 0x80000
-            if nb2 > 0:
+            if held > 0:
                 p.file_paths.append(n3.path)
                 p.file_sizes.append(size)
                 p.file_runs.append(runs2)
+                p.file_logical.append(logical)
         elif n3.kind == "symlink":
             tb: list[int] = bytes_of(n3.target)
             size = len(tb)
@@ -1036,7 +1105,8 @@ def ext4_plan(entries: list[Ext4Entry], params: Ext4Params) -> Ext4Plan:
             total_blocks += 1
         total_blocks += _tree_blocks_of(area)
         _write_inode(p, n3, ino, area, flags, size, links[ino], total_blocks, acl, xplans[i], params.default_mtime, extra)
-        i = i
+    if params.journal_blocks > 0:
+        _write_journal(p, params, extra)
     if p.cur_group >= p.group_count:
         raise ValueError("ext4: out of space while laying out the image")
     # ---- bitmaps, descriptors, superblock
@@ -1188,6 +1258,43 @@ def _write_inode(p: Ext4Plan, n: Ext4Entry, ino: int, area: list[int], flags: in
     _mput(p, tbl * p.bs + idx * isz, b)
 
 
+def _uuid_of(p: Ext4Plan, params: Ext4Params) -> list[int]:
+    if len(params.uuid) == 16:
+        return params.uuid
+    return _derive_uuid(params.label, p.blocks_count, p.inodes_count)
+
+
+def _be32x(buf: list[int], off: int, v: int) -> None:
+    for k in range(4):
+        buf[off + k] = (v >> (24 - 8 * k)) & 255
+
+
+def _write_journal(p: Ext4Plan, params: Ext4Params, extra: int) -> None:
+    """Inode 8: an empty JBD2 journal (version 2 superblock, the other blocks zero)."""
+    count: int = params.journal_blocks
+    runs: list[int] = _alloc(p, count)
+    area: list[int] = _extent_area(p, runs)
+    p.journal_area = area
+    p.journal_size = count * p.bs
+    e: Ext4Entry = Ext4Entry()
+    e.kind = "file"
+    e.mode = 384
+    e.mtime = params.default_mtime
+    e.atime = e.mtime
+    e.ctime = e.mtime
+    _write_inode(p, e, 8, area, 0x80000, p.journal_size, 1, count + _tree_blocks_of(area), 0, _XPlan(), params.default_mtime, extra)
+    j: list[int] = [0] * 1024
+    _be32x(j, 0, 0xC03B3998)
+    _be32x(j, 4, 4)
+    _be32x(j, 12, p.bs)
+    _be32x(j, 16, count)
+    _be32x(j, 20, 1)
+    _be32x(j, 24, 1)
+    j[48:64] = _uuid_of(p, params)
+    _be32x(j, 64, 1)
+    _mput(p, runs[0] * p.bs, j)
+
+
 def _superblock(p: Ext4Plan, params: Ext4Params, group: int, free_blocks: int, extra: int) -> list[int]:
     sb: list[int] = [0] * 1024
     put32x(sb, 0x00, p.inodes_count)
@@ -1218,10 +1325,14 @@ def _superblock(p: Ext4Plan, params: Ext4Params, group: int, free_blocks: int, e
     put32x(sb, 0x5C, 0x8)
     put32x(sb, 0x60, 0x2 | 0x40)
     put32x(sb, 0x64, 0x1 | 0x2 | 0x8 | 0x20 | 0x40)
-    u: list[int] = params.uuid
-    if len(u) != 16:
-        u = _derive_uuid(params.label, p.blocks_count, p.inodes_count)
-    sb[0x68:0x78] = u
+    sb[0x68:0x78] = _uuid_of(p, params)
+    if len(p.journal_area) > 0:
+        put32x(sb, 0x5C, 0x8 | 0x4)
+        put32x(sb, 0xE0, 8)
+        sb[0xFD] = 1                    # s_jnl_blocks below is a copy of the inode
+        sb[0x10C:0x10C + 60] = p.journal_area
+        put32x(sb, 0x10C + 60, (p.journal_size >> 32) & 0xFFFFFFFF)
+        put32x(sb, 0x10C + 64, p.journal_size & 0xFFFFFFFF)
     lab: list[int] = bytes_of(params.label)
     if len(lab) > 16:
         lab = lab[0:16]
@@ -1323,6 +1434,7 @@ def ext4_write_image(p: Ext4Plan, data: DataSource, sink: ImageSink) -> None:
         r: int = 0
         host: str = data.host_file(path)
         while r < len(runs):
+            pos = p.file_logical[f][r // 2] * p.bs
             at: int = runs[r] * p.bs
             span: int = runs[r + 1] * p.bs
             done: int = 0

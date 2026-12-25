@@ -3,7 +3,7 @@
 It cross-checks what the structures claim against what is reachable: block
 and inode bitmaps against the blocks and inodes the inodes really use,
 per-group and total free counts, directory link counts, blocks used twice,
-and the metadata layout of every group. Journal and checksums are ignored.
+and the metadata layout of every group. Journal content and checksums are ignored.
 Pure Tigr, no file access.
 """
 
@@ -105,6 +105,10 @@ def ext4_check(v: Ext4Fs, limit: int = 40) -> list[str]:
                     m.add("inode " + str(ino) + " is in use but free in the bitmap")
             idx += 1
         g += 1
+    if (v.compat & 0x4) != 0:          # the journal inode is reserved, its blocks are in use
+        jn: Inode = ext4_inode(v, 8)
+        if jn.mode != 0:
+            _check_inode(m, v, jn, refs, isdir, seen_acl)
     # directories and link counts
     ino2: int = 1
     while ino2 <= v.inodes_count:

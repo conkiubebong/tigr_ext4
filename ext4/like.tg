@@ -1,0 +1,50 @@
+"""Make a freshly written image carry the superblock settings of the image it replaces."""
+
+import tigrfs_windows as fs
+from ext4 import Ext4Fs, u16le, u32le, group_has_super
+from ext4.files import ext4_file_open
+from ext4.features import ext4_match_features
+
+_HAS_JOURNAL: int = 0x4
+_FLEX_BG: int = 0x200
+
+# [offset, bytes] of settings that do not depend on the layout: write and check times, mount
+# limits, error behaviour, last mount path, directory hash seed and version, default mount
+# options, creation time, misc flags, lifetime writes
+_KEPT: list[list[int]] = [[0x30, 4], [0x36, 2], [0x3C, 2], [0x40, 4], [0x88, 64], [0xEC, 16], [0xFC, 1], [0x100, 4], [0x108, 4], [0x160, 4], [0x178, 8]]
+
+
+def ext4_journal_blocks(superblock: list[int]) -> int:
+    """Blocks of the internal journal of the image with this superblock (the 1024 bytes
+    found at offset 1024), 0 when it has none."""
+    if len(superblock) < 1024 or u16le(superblock, 0x38) != 0xEF53:
+        return 0
+    if (u32le(superblock, 0x5C) & _HAS_JOURNAL) == 0 or superblock[0xFD] != 1:
+        return 0
+    size: int = (u32le(superblock, 0x10C + 60) << 32) | u32le(superblock, 0x10C + 64)
+    return size // (1024 << u32le(superblock, 0x18))
+
+
+def ext4_match_superblock(path: str, original: list[int]) -> list[int]:
+    """Copy the settings and the safe feature flags of the `original` superblock into the image
+    at `path` (primary and backups). The journal itself is made by the writer. Returns the
+    image's [compat, incompat, ro_compat] afterwards."""
+    if len(original) < 1024 or u16le(original, 0x38) != 0xEF53:
+        raise ValueError("ext4: not a superblock")
+    v: Ext4Fs = ext4_file_open(path)
+    bs: int = v.block_size
+    for g in range(v.group_count):
+        if g > 0 and not group_has_super(v, g):
+            continue
+        at: int = 1024 if g == 0 else (v.first_data_block + g * v.blocks_per_group) * bs
+        sb: list[int] = fs.read_range(path, at, 1024)
+        if len(sb) < 1024 or u16le(sb, 0x38) != 0xEF53:
+            continue
+        for f in _KEPT:
+            sb[f[0]:f[0] + f[1]] = original[f[0]:f[0] + f[1]]
+        if u32le(sb, 0x04) == u32le(original, 0x04):
+            sb[0x08:0x0C] = original[0x08:0x0C]      # reserved blocks, same size only
+        if (u32le(original, 0x60) & _FLEX_BG) != 0:
+            sb[0x174] = original[0x174]
+        fs.write_range(path, at, sb)
+    return ext4_match_features(path, u32le(original, 0x5C), u32le(original, 0x60), u32le(original, 0x64))

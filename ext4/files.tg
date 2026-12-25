@@ -22,6 +22,7 @@ Every function that takes a folder also takes `tree`, `manifest` and `names`
 to keep the files, `ext4.txt` and `names.txt` somewhere else ("" = in the folder).
 """
 
+import mem
 import tigrfs_windows as fs
 from win32.file import File, open_read, create, FILE_BEGIN
 from ext4.rawcopy import RawCopier, long_path, require_open
@@ -351,7 +352,43 @@ def _scan(root: str, prefix: str, found: list[str], kinds: list[str]) -> None:
             kinds.append("file")
 
 
-def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extra_inodes: int = 0, tree: str = "", manifest: str = "", names: str = "") -> Ext4Plan:
+@extern("C", dll="ntdll.dll")
+def RtlCompareMemoryUlong(source: int, length: int, pattern: u32) -> int:
+    pass
+
+
+@extern("C", dll="ntdll.dll")
+def RtlFillMemory(target: int, length: u64, value: i32) -> None:
+    pass
+
+
+def _zero_blocks(path: str, bs: int, block: int) -> list[int]:
+    """[first block, count, ...] of the blocks of a file that hold only zeros."""
+    f: File = open_read(path)
+    require_open(f)
+    out: list[int] = []
+    at: int = 0
+    while True:
+        got: int = f.read_block(block, 1048576)
+        if got <= 0:
+            break
+        whole: int = (got + bs - 1) // bs * bs
+        if whole > got:
+            RtlFillMemory(block + got, u64(whole - got), i32(0))
+        for k in range(whole // bs):
+            if RtlCompareMemoryUlong(block + k * bs, bs, u32(0)) != bs:
+                continue
+            if len(out) > 0 and out[len(out) - 2] + out[len(out) - 1] == at + k:
+                out[len(out) - 1] += 1
+            else:
+                out.append(at + k)
+                out.append(1)
+        at += whole // bs
+    f.close()
+    return out
+
+
+def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extra_inodes: int = 0, tree: str = "", manifest: str = "", names: str = "", journal_blocks: int = 0, holes: bool = False) -> Ext4Plan:
     """Plan an image from a folder made by `ext4_extract` (`rootfs` and
     `ext4.txt`). File sizes come from the files on disk; files of `rootfs`
     that the manifest does not list are added (0644, directories 0755, owner 0);
@@ -439,6 +476,17 @@ def ext4_file_plan(srcdir: str, min_blocks: int = 0, extra_blocks: int = 0, extr
     p.min_blocks = min_blocks
     p.extra_blocks = extra_blocks
     p.extra_inodes = extra_inodes
+    p.journal_blocks = journal_blocks
+    if holes:
+        block: int = mem.alloc(1048576)
+        for h in man.entries:
+            if h.kind != "file" or h.link_of != "" or h.size < p.block_size:
+                continue
+            found_holes: list[int] = _zero_blocks(_disk(root, _rel(disk_names, h.path)), p.block_size, block)
+            # more stretches than one extent level holds: keep the file whole
+            if len(found_holes) > 0 and len(found_holes) < 2000:
+                p.holes[h.path] = found_holes
+        mem.free(block)
     return ext4_plan(man.entries, p)
 
 
@@ -457,11 +505,12 @@ def _plan_names(srcdir: str, plan: Ext4Plan, names_path: str = "") -> dict[str, 
     return names
 
 
-def ext4_file_pack(srcdir: str, dst: str, min_blocks: int = 0, extra_blocks: int = 0, extra_inodes: int = 0, tree: str = "", manifest: str = "", names: str = "") -> Ext4Plan:
+def ext4_file_pack(srcdir: str, dst: str, min_blocks: int = 0, extra_blocks: int = 0, extra_inodes: int = 0, tree: str = "", manifest: str = "", names: str = "", journal_blocks: int = 0, holes: bool = False) -> Ext4Plan:
     """Build the ext4 image `dst` from a folder made by `ext4_extract`. Only
     data regions are written (the rest is a hole of zeros); the file ends at
-    the full image size. Returns the plan (see `ext4.writer.ext4_regions`)."""
-    plan: Ext4Plan = ext4_file_plan(srcdir, min_blocks, extra_blocks, extra_inodes, tree, manifest, names)
+    the full image size. `holes` leaves all-zero blocks of files unallocated.
+    Returns the plan (see `ext4.writer.ext4_regions`)."""
+    plan: Ext4Plan = ext4_file_plan(srcdir, min_blocks, extra_blocks, extra_inodes, tree, manifest, names, journal_blocks, holes)
     sink: FileSink = FileSink(dst)
     try:
         ext4_write_image(plan, DirData(_or(tree, srcdir, "rootfs"), _plan_names(srcdir, plan, names)), sink)
