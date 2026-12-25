@@ -3,7 +3,11 @@
 The writer makes a plain layout. Three flags found on Android vendor images can be turned on
 afterwards without moving anything: dir_index (linear directories stay valid), flex_bg (with
 flex size 1) and gdt_csum (needs a checksum in every group descriptor). Other flags would need
-structures the image does not have and are left alone."""
+structures the image does not have and are left alone.
+
+Android's userdata also carries encrypt, casefold and verity. They only allow something that no
+file of a freshly written image uses yet, so they can be turned on too (casefold with its
+encoding, UTF-8). quota and project need quota inodes and are not faked."""
 
 import tigrfs_windows as fs
 from ext4 import Ext4Fs, u16le, u32le, group_has_super
@@ -12,6 +16,9 @@ from ext4.files import ext4_file_open
 _DIR_INDEX: int = 0x20
 _FLEX_BG: int = 0x200
 _GDT_CSUM: int = 0x10
+_ENCRYPT: int = 0x10000
+_CASEFOLD: int = 0x20000
+_VERITY: int = 0x8000
 
 
 def _crc16(crc: int, data: list[int]) -> int:
@@ -41,12 +48,13 @@ def ext4_match_features(path: str, compat: int, incompat: int, ro_compat: int) -
     in the primary and every backup superblock. Returns the image's flags afterwards."""
     v: Ext4Fs = ext4_file_open(path)
     add_c: int = compat & _DIR_INDEX & ~v.compat
-    add_i: int = incompat & _FLEX_BG & ~v.incompat
-    add_r: int = ro_compat & _GDT_CSUM & ~v.ro_compat
+    add_i: int = incompat & (_FLEX_BG | _ENCRYPT | _CASEFOLD) & ~v.incompat
+    add_r: int = ro_compat & (_GDT_CSUM | _VERITY) & ~v.ro_compat
+    sums: bool = (add_r & _GDT_CSUM) != 0
     now: list[int] = [v.compat | add_c, v.incompat | add_i, v.ro_compat | add_r]
     if add_c == 0 and add_i == 0 and add_r == 0:
         return now
-    if add_r != 0 and v.desc_size != 32:
+    if sums and v.desc_size != 32:
         raise ValueError("ext4: gdt_csum is only added to 32-byte group descriptors")
     bs: int = v.block_size
     for g in range(v.group_count):
@@ -62,8 +70,10 @@ def ext4_match_features(path: str, compat: int, incompat: int, ro_compat: int) -
         _put32(sb, 0x64, u32le(sb, 0x64) | add_r)
         if add_c != 0 and sb[0xFC] == 0:
             sb[0xFC] = 1                # half_md4 for directories the kernel indexes later
+        if (add_i & _CASEFOLD) != 0 and sb[0x27C] == 0 and sb[0x27D] == 0:
+            sb[0x27C] = 1               # s_encoding: utf8
         fs.write_range(path, at, sb)
-        if add_r != 0:
+        if sums:
             table: int = (block + 1) * bs
             gd: list[int] = fs.read_range(path, table, v.group_count * 32)
             uuid: list[int] = sb[0x68:0x78]

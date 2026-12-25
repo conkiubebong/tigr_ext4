@@ -39,6 +39,12 @@ Read and extract ext4 filesystem images (Android partitions). Data are `list[int
 | --- | --- |
 | `ext4_check(v, limit=40) -> list[str]` | read-only consistency check (bitmaps, free counts, link counts, shared blocks, layout); empty means consistent |
 
+## API (`import ext4.features`, needs `tigr_fs`)
+
+| Function | What it does |
+| --- | --- |
+| `ext4_match_features(path, compat, incompat, ro_compat) -> list[int]` | add the original's flags that need no new structures: dir_index, flex_bg, gdt_csum, and encrypt, casefold (UTF-8), verity as on Android userdata |
+
 ## API (`import ext4.writer`, pure)
 
 See [Writing images](writer.md): `ext4_plan`, `ext4_write_image`, `ext4_build`, `ext4_regions`, `ext4_parse_manifest`, `Ext4Params`, `DataSource`, `ImageSink`.
